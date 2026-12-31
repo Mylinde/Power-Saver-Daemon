@@ -1,0 +1,18 @@
++++ 1.11.0 --- 31.12.2026 +++
+
+  * Major Changes
+    - First version without TLP
+
+  * Features
+    Application Profile Holds:
+    - Added psd hold {SAV|BAL|PRF|power-saver|balanced|performance} [--] command
+      * Requests a system-wide profile through the psd-dbus D-Bus bridge
+      * Keeps the D-Bus connection open while the command runs and releases the hold afterwards
+      * Requires Python 3 and dbus-python; powerprofilesctl is not required
+    - For successful flatpak run commands, checks for a running application instance
+      * Supports launchers that forward requests to an already running instance
+      * Releases the hold if no instance appears within three seconds or flatpak ps fails
+
+  * Documentation
+    - Documented hold syntax, the VSCodium Flatpak example, and prerequisites
+    - Explained profile priority, manual overrides, and power-saver hold limitations

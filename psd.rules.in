@@ -1,0 +1,5 @@
+# psd - udev rules
+#
+SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_TYPE}=="Mains", ATTR{online}=="0", RUN+="/usr/bin/systemctl start --no-block psd.service"
+SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_TYPE}=="Mains", ATTR{online}=="1", RUN+="/usr/bin/systemctl stop --no-block psd.service"
+

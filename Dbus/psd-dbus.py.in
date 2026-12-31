@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+import os
+import signal
+import subprocess
+import dbus
+import dbus.service
+import dbus.mainloop.glib
+from gi.repository import GLib, Gio
+
+
+RUNDIR = "/run/psd"
+ACTIVE_FILE = os.path.join(RUNDIR, "active_profile")
+OVERRIDE_FILE = os.path.join(RUNDIR, "manual_override")
+PID_FILE = os.path.join(RUNDIR, "psd.pid")
+
+MAP_PSD_TO_PPD = {"SAV": "power-saver", "BAL": "balanced", "PRF": "performance"}
+MAP_PPD_TO_PSD = {"power-saver": "SAV", "balanced": "BAL", "performance": "PRF"}
+
+IFACE_UPOWER = "org.freedesktop.UPower.PowerProfiles"
+PATH_UPOWER = "/org/freedesktop/UPower/PowerProfiles"
+
+IFACE_HADESS = "net.hadess.PowerProfiles"
+PATH_HADESS = "/net/hadess/PowerProfiles"
+
+
+class BridgeState:
+    def __init__(self):
+        self.active_profile = "power-saver"
+        self.holds = {}  # cookie -> (app_id, profile, reason, sender)
+        self.next_cookie = 1
+        self.objects = []
+        os.makedirs(RUNDIR, exist_ok=True)
+
+    def read_file(self, path):
+        try:
+            with open(path, "r") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    def is_psd_running(self):
+        pid_str = self.read_file(PID_FILE)
+        if pid_str.isdigit():
+            try:
+                os.kill(int(pid_str), 0)
+                return True
+            except ProcessLookupError:
+                pass
+        return False
+
+    def notify_psd(self):
+        pid_str = self.read_file(PID_FILE)
+        if pid_str.isdigit():
+            try:
+                os.kill(int(pid_str), signal.SIGUSR2)
+            except ProcessLookupError:
+                pass
+
+    def emit_changed(self, changed_props):
+        dbus_props = dbus.Dictionary(changed_props, signature="sv")
+        empty_invalidated = dbus.Array(signature="s")
+        for obj, iface in self.objects:
+            obj.PropertiesChanged(iface, dbus_props, empty_invalidated)
+
+    def sync_from_psd(self):
+        psd_prof = self.read_file(ACTIVE_FILE)
+        new_ppd = MAP_PSD_TO_PPD.get(psd_prof)
+        if new_ppd and new_ppd != self.active_profile:
+            self.active_profile = new_ppd
+            self.emit_changed({"ActiveProfile": dbus.String(self.active_profile)})
+        return False
+
+    def set_profile_from_desktop(self, ppd_profile):
+        if ppd_profile not in MAP_PPD_TO_PSD:
+            raise dbus.exceptions.DBusException(
+                "org.freedesktop.DBus.Error.InvalidArgs",
+                f"Unknown profile: {ppd_profile}",
+            )
+
+        # Echo Protection!
+        # If PSD already has this profile active (e.g., after an automatic switch),
+        # the desktop has only mirrored the PropertiesChanged signal -> ignore it!
+        if ppd_profile == self.active_profile:
+            if ppd_profile == "power-saver" and os.path.exists(OVERRIDE_FILE):
+                os.remove(OVERRIDE_FILE)
+                self.notify_psd()
+            return
+
+        psd_prof = MAP_PPD_TO_PSD[ppd_profile]
+
+        if self.is_psd_running():
+            if ppd_profile == "power-saver":
+                if os.path.exists(OVERRIDE_FILE):
+                    os.remove(OVERRIDE_FILE)
+            else:
+                with open(OVERRIDE_FILE, "w") as f:
+                    f.write(psd_prof)
+            self.notify_psd()
+        else:
+            subprocess.Popen(["/usr/bin/psd", "apply", psd_prof])
+
+        self.active_profile = ppd_profile
+        self.emit_changed({"ActiveProfile": dbus.String(self.active_profile)})
+
+    def get_holds_dbus(self):
+        return dbus.Array(
+            [
+                dbus.Dictionary({"ApplicationId": app_id, "Profile": prof, "Reason": reason}, signature="sv")
+                for app_id, prof, reason, _ in self.holds.values()
+            ],
+            signature="a{sv}",
+        )
+
+    def _apply_hold_state(self):
+        held_profiles = {prof for _, prof, _, _ in self.holds.values()}
+        if "performance" in held_profiles:
+            if self.is_psd_running():
+                with open(OVERRIDE_FILE, "w") as f:
+                    f.write("PRF")
+                self.notify_psd()
+            else:
+                subprocess.Popen(["/usr/bin/psd", "apply", "PRF"])
+            if self.active_profile != "performance":
+                self.active_profile = "performance"
+                self.emit_changed({"ActiveProfile": dbus.String(self.active_profile)})
+        elif "balanced" in held_profiles:
+            if self.is_psd_running():
+                with open(OVERRIDE_FILE, "w") as f:
+                    f.write("BAL")
+                self.notify_psd()
+            else:
+                subprocess.Popen(["/usr/bin/psd", "apply", "BAL"])
+            if self.active_profile != "balanced":
+                self.active_profile = "balanced"
+                self.emit_changed({"ActiveProfile": dbus.String(self.active_profile)})
+        else:
+            if self.is_psd_running():
+                if os.path.exists(OVERRIDE_FILE):
+                    os.remove(OVERRIDE_FILE)
+                self.notify_psd()
+                if self.active_profile != "power-saver":
+                    self.active_profile = "power-saver"
+                    self.emit_changed({"ActiveProfile": dbus.String(self.active_profile)})
+            else:
+                subprocess.Popen(["/usr/bin/psd", "apply", "PRF"])
+                if self.active_profile != "performance":
+                    self.active_profile = "performance"
+                    self.emit_changed({"ActiveProfile": dbus.String(self.active_profile)})
+
+
+
+    def hold_profile(self, profile, reason, app_id, sender=None):
+        if profile not in MAP_PPD_TO_PSD:
+            raise dbus.exceptions.DBusException("org.freedesktop.DBus.Error.InvalidArgs", "Invalid profile")
+        cookie = dbus.UInt32(self.next_cookie)
+        self.next_cookie += 1
+        self.holds[int(cookie)] = (str(app_id), str(profile), str(reason), str(sender or ""))
+        self.emit_changed({"ActiveProfileHolds": self.get_holds_dbus()})
+        self._apply_hold_state()
+        return cookie
+
+    def release_profile(self, cookie):
+        if int(cookie) in self.holds:
+            del self.holds[int(cookie)]
+            self.emit_changed({"ActiveProfileHolds": self.get_holds_dbus()})
+            self._apply_hold_state()
+
+    def on_name_owner_changed(self, name, old_owner, new_owner):
+        if old_owner and not new_owner:
+            stale = [c for c, (_, _, _, sender) in self.holds.items() if sender == old_owner]
+            if stale:
+                for c in stale:
+                    del self.holds[c]
+                self.emit_changed({"ActiveProfileHolds": self.get_holds_dbus()})
+                self._apply_hold_state()
+
+
+class PowerProfilesObject(dbus.service.Object):
+    def __init__(self, bus, path, iface, state):
+        self.state = state
+        self.iface = iface
+        dbus.service.Object.__init__(self, bus, path)
+        self.state.objects.append((self, iface))
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface_name, property_name):
+        return self.GetAll(interface_name)[property_name]
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface_name):
+        profiles = dbus.Array(
+            [
+                dbus.Dictionary({"Profile": "power-saver", "CpuDriver": "psd", "PlatformDriver": "psd"}, signature="sv"),
+                dbus.Dictionary({"Profile": "balanced", "CpuDriver": "psd", "PlatformDriver": "psd"}, signature="sv"),
+                dbus.Dictionary({"Profile": "performance", "CpuDriver": "psd", "PlatformDriver": "psd"}, signature="sv"),
+            ],
+            signature="a{sv}",
+        )
+
+        return dbus.Dictionary(
+            {
+                "ActiveProfile": self.state.active_profile,
+                "PerformanceInhibited": "",
+                "PerformanceDegraded": "",
+                "Profiles": profiles,
+                "ActiveProfileHolds": self.state.get_holds_dbus(),
+                "Version": "0.23-psd",
+            },
+            signature="sv",
+        )
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="ssv")
+    def Set(self, interface_name, property_name, value):
+        if property_name == "ActiveProfile":
+            self.state.set_profile_from_desktop(str(value))
+
+    @dbus.service.signal(dbus.PROPERTIES_IFACE, signature="sa{sv}as")
+    def PropertiesChanged(self, interface_name, changed_properties, invalidated_properties):
+        pass
+
+    @dbus.service.method(IFACE_UPOWER, in_signature="sss", out_signature="u", sender_keyword="sender")
+    @dbus.service.method(IFACE_HADESS, in_signature="sss", out_signature="u", sender_keyword="sender")
+    def HoldProfile(self, profile, reason, app_id, sender=None):
+        return self.state.hold_profile(profile, reason, app_id, sender)
+
+    @dbus.service.method(IFACE_UPOWER, in_signature="u")
+    @dbus.service.method(IFACE_HADESS, in_signature="u")
+    def ReleaseProfile(self, cookie):
+        self.state.release_profile(cookie)
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    names = [
+        dbus.service.BusName(IFACE_UPOWER, bus),
+        dbus.service.BusName(IFACE_HADESS, bus),
+    ]
+    state = BridgeState()
+    obj_upower = PowerProfilesObject(bus, PATH_UPOWER, IFACE_UPOWER, state)
+    obj_hadess = PowerProfilesObject(bus, PATH_HADESS, IFACE_HADESS, state)
+
+    state.sync_from_psd()
+
+    # Catch SIGUSR2 safely so it can never terminate the process
+    signal.signal(signal.SIGUSR2, lambda signum, frame: GLib.idle_add(state.sync_from_psd))
+
+    # Direct file monitoring on /run/psd/active_profile (always applies, even when the daemon stops)
+    def on_dir_changed(monitor, file, other_file, event_type):
+        if file and file.get_basename() == "active_profile":
+            GLib.timeout_add(50, state.sync_from_psd)
+
+    gdir = Gio.File.new_for_path(RUNDIR)
+    monitor = gdir.monitor_directory(Gio.FileMonitorFlags.NONE, None)
+    monitor.connect("changed", on_dir_changed)
+
+    # Automatically release holds if the requesting app crashes or disconnects
+    bus.add_signal_receiver(
+        state.on_name_owner_changed,
+        signal_name="NameOwnerChanged",
+        dbus_interface="org.freedesktop.DBus",
+    )
+
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,4237 @@
+#!/bin/bash
+# psd - Workload-dependent profile switching (SAV/BAL/PRF)
+# Automatically switches between SAV, BAL, and PRF profiles based on workload.
+#
+# +++ 1.11.0 --- 31.12.2026 +++
+#
+# Copyright (c) 2026 Mario Herrmann <marioherrmann at posteo.de>.
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Note: Developed using AI-assisted coding and iteratively tested on Ubuntu 24.04.5 system.
+#
+# shellcheck disable=SC1090,SC2034,SC2043,SC2046,SC2153,SC2154,SC2188,SC2235,SC2269
+
+# Helper functions
+
+LC_ALL=C
+RUNDIR=/run/psd
+VARDIR=/var/lib/psd
+LOCKFILE=$RUNDIR/lock
+FLOCK=$(command -v flock)
+readonly FLOCK
+PSD_LOCK_HELD=0
+PSD_LOCK_NAME=""
+
+create_pidfile() {
+    [ -n "$RUNDIR" ] || RUNDIR=/run/psd
+    mkdir -p "$RUNDIR"
+    printf "%s" "$$" > "$RUNDIR/psd.pid"
+}
+
+remove_pidfile() {
+    rm -f "$RUNDIR/psd.pid" 2>/dev/null || true
+}
+
+# Local fallback logger.
+if ! command -v echo_debug >/dev/null 2>&1; then
+    echo_debug() {
+        local topic="$1"
+        shift
+        [ -n "$*" ] || return 0
+        printf "[%s] %s\n" "$topic" "$*" 2>/dev/null || true
+    }
+fi
+
+# get exclusive lock: non-blocking
+lock_psd () {
+    # $1: lock id (default: psd)
+    # rc: 0=success/1=failed
+    local lock_id="${1:-psd}"
+
+    if [ "${PSD_LOCK_HELD:-0}" -eq 1 ]; then
+        if [ "${PSD_LOCK_NAME:-}" = "${lock_id}" ]; then
+            return 0
+        fi
+        echo_debug "lock" "lock_psd(${lock_id}).already_held_by_${PSD_LOCK_NAME:-unknown}"
+        return 1
+    fi
+
+    if [ -z "${FLOCK:-}" ]; then
+        echo_debug "lock" "lock_psd(${lock_id}).flock_missing"
+        return 1
+    fi
+
+    if { exec 9> "${LOCKFILE}_${lock_id}"; } 2>/dev/null && "$FLOCK" -n 9; then
+        PSD_LOCK_HELD=1
+        PSD_LOCK_NAME="${lock_id}"
+        echo_debug "lock" "lock_psd(${lock_id}).success"
+        return 0
+    fi
+
+    echo_debug "lock" "lock_psd(${lock_id}).failed"
+    { exec 9>&-; } 2>/dev/null || true
+    return 1
+}
+
+# free exclusive lock
+unlock_psd () {
+    # $1: lock id (default: psd)
+    local lock_id="${1:-psd}"
+
+    if [ "${PSD_LOCK_HELD:-0}" -ne 1 ]; then
+        return 0
+    fi
+
+    if [ -n "${PSD_LOCK_NAME:-}" ] && [ "${PSD_LOCK_NAME}" != "${lock_id}" ]; then
+        echo_debug "lock" "unlock_psd(${lock_id}).ignored_owner_${PSD_LOCK_NAME}"
+        return 0
+    fi
+
+    # free fd 9; keep lock file path persistent
+    { exec 9>&-; } 2>/dev/null || true
+    PSD_LOCK_HELD=0
+    PSD_LOCK_NAME=""
+    echo_debug "lock" "unlock_psd(${lock_id})"
+
+    return 0
+}
+
+# In-memory caches for psd-state.conf and psd-candidates.conf
+# These variables store file contents in RAM to minimize disk I/O
+psd_state_cache=""
+candidates_cache=""
+psd_state_loaded=0
+candidates_cache_loaded=0
+
+# Signal handlers for graceful reloads
+handle_sighup() {
+    echo_debug "power-saver" "Received SIGHUP: reloading state caches"
+    reload_cache
+}
+
+handle_sigusr1() {
+    echo_debug "power-saver" "Received SIGUSR1: forcing cache sync to disk"
+    save_psd_state
+}
+
+PSD_WAKEUP=0
+handle_sigusr2() {
+    PSD_WAKEUP=1
+}
+
+is_running() {
+    [ -f "$RUNDIR/psd.pid" ] || return 1
+    pid=$(cat "$RUNDIR/psd.pid")
+    [ -n "$pid" ] || return 1
+    kill -0 "$pid" 2>/dev/null
+}
+
+normalize_choice_list() {
+    printf '%s\n' "$1" | tr '[]' '  ' | tr '[:space:]' ' ' | tr -s ' '
+}
+
+# Extract active token from kernel strings like "[default] performance powersave".
+extract_active_choice() {
+    local value="$1"
+    local active
+
+    case "$value" in
+        *"["*"]"*)
+            active=${value#*[}
+            active=${active%%]*}
+            ;;
+        *)
+            # shellcheck disable=SC2086
+            set -- $value
+            active="$1"
+            ;;
+    esac
+
+    [ -n "$active" ] && printf '%s\n' "$active"
+}
+
+# Collapse multi-line values into a compact, unique, comma-separated list.
+summarize_multiline_values() {
+    local raw="$1"
+
+    [ -n "$raw" ] || {
+        echo "-"
+        return 0
+    }
+
+    printf '%s\n' "$raw" | awk '
+        NF {
+            gsub(/^[ \t]+|[ \t]+$/, "")
+            if ($0 != "" && !seen[$0]++) {
+                vals[++n] = $0
+            }
+        }
+        END {
+            if (n == 0) {
+                print "-"
+            } else {
+                for (i = 1; i <= n; i++) {
+                    printf "%s%s", vals[i], (i < n ? ", " : "\n")
+                }
+            }
+        }
+    '
+}
+
+# For choice-list lines like "[none] mq-deadline", keep only active values.
+summarize_active_choice_values() {
+    local raw="$1"
+    local line active extracted=""
+
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        active=$(extract_active_choice "$line")
+        [ -n "$active" ] || continue
+        if [ -z "$extracted" ]; then
+            extracted="$active"
+        else
+            extracted="${extracted}
+${active}"
+        fi
+    done <<EOF
+$raw
+EOF
+
+    summarize_multiline_values "$extracted"
+}
+
+# Pick first candidate that exists in a space-separated availability string.
+pick_first_available() {
+    local pfa_available="$1"
+    shift
+    local pfa_normalized pfa_candidate
+
+    pfa_normalized=$(normalize_choice_list "$pfa_available")
+
+    for pfa_candidate in "$@"; do
+        [ -n "$pfa_candidate" ] || continue
+        case " $pfa_normalized " in
+            *" $pfa_candidate "*)
+                printf '%s' "$pfa_candidate"
+                return 0
+                ;;
+        esac
+    done
+
+    return 1
+}
+
+# Check if kernel version is greater than 7.0
+kernel_gt_7_0() {
+    local krel major minor
+
+    krel="$(uname -r 2>/dev/null)"
+    major="${krel%%.*}"
+    minor="${krel#*.}"
+    minor="${minor%%.*}"
+
+    case "$major" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+
+    case "$minor" in
+        ''|*[!0-9]*) minor=0 ;;
+    esac
+
+    if [ "$major" -gt 7 ] || { [ "$major" -eq 7 ] && [ "$minor" -gt 0 ]; }; then
+        return 0
+    fi
+
+    return 1
+}
+
+write_to_sysfs() {
+    local value="$1"
+    local file="$2"
+    local current="" written=""
+
+    [ -n "$value" ] || return 0
+    [ -f "$file" ] || return 0
+    [ -w "$file" ] || return 0
+
+    read -r current < "$file" 2>/dev/null || true
+    [ "$current" = "$value" ] && return 0
+
+    printf '%s\n' "$value" > "$file" 2>/dev/null || return 1
+
+    written=$(cat "$file" 2>/dev/null || true)
+    case "$written" in
+        "$value"|*"[$value]"*) return 0 ;;
+    esac
+
+    printf '%s\n' "$value" > "$file" 2>/dev/null || return 1
+    written=$(cat "$file" 2>/dev/null || true)
+    case "$written" in
+        "$value"|*"[$value]"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Write a value to all files matching a pattern.
+write_pattern_to_sysfs() {
+    local value="$1"
+    local pattern="$2"
+    local file current written_value rc=0
+
+    [ -n "$value" ] || return 0
+    [ -n "$pattern" ] || return 0
+
+    for file in $pattern; do
+        [ -f "$file" ] || continue
+        [ -w "$file" ] || continue
+
+        if read -r current < "$file" 2>/dev/null && [ "$current" = "$value" ]; then
+            continue
+        fi
+
+        if ! printf '%s\n' "$value" > "$file" 2>/dev/null; then
+            rc=1
+            continue
+        fi
+
+        written_value=$(cat "$file" 2>/dev/null || true)
+        case "$written_value" in
+            "$value"|*"[$value]"*) ;;
+            *)
+                printf '%s\n' "$value" > "$file" 2>/dev/null || rc=1
+                ;;
+        esac
+    done
+
+    return "$rc"
+}
+
+# Manage charge thresholds on the first detected battery (supports 60-100%).
+charge_threshold() {
+    local bat_path
+    local requested_end="$1"
+    bat_path=$(find /sys/class/power_supply/BAT* 2>/dev/null | head -n 1)
+
+    [ -z "$bat_path" ] && return 1
+
+    local end="${bat_path}/charge_control_end_threshold"
+    local start="${bat_path}/charge_control_start_threshold"
+
+    local end_threshold=100
+    local start_threshold=0
+
+    [ -f "$end" ] && end_threshold=$(cat "$end" 2>/dev/null || echo 100)
+    [ -f "$start" ] && start_threshold=$(cat "$start" 2>/dev/null || echo 0)
+
+    # Always enforce a sane start threshold floor if supported by hardware.
+    if [ "$start_threshold" -lt 20 ] && [ -f "$start" ] && [ -w "$start" ]; then
+        printf "%s" 20 > "$start" 2>/dev/null || true
+    fi
+
+    case "$requested_end" in
+        post)
+            if [ "$end_threshold" -gt 80 ] && [ -f "$end" ] && [ -w "$end" ]; then
+                printf "%s" 80 > "$end" 2>/dev/null || true
+            fi
+            ;;
+        ''|*[!0-9]*)
+            ;;
+        *)
+            if [ "$requested_end" -ge 60 ] && [ "$requested_end" -le 100 ] && [ -f "$end" ] && [ -w "$end" ]; then
+                if [ "$end_threshold" -ne "$requested_end" ]; then
+                    printf "%s" "$requested_end" > "$end" 2>/dev/null || true
+                    echo_debug "power-saver" "Smart Charging: End threshold set to ${requested_end}%"
+                fi
+            fi
+            ;;
+    esac
+}
+
+# Check only the current ESC key state; do not read or record keyboard events.
+esc_key_is_pressed() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        return 2
+    fi
+
+    python3 - <<'PY'
+import fcntl
+import glob
+import os
+import struct
+import sys
+
+# EVIOCGKEY returns a native unsigned-long bitmap of the current key states.
+size = 96
+request = 0x80000000 | (size << 16) | (ord('E') << 8) | 0x18
+readable = False
+for path in glob.glob('/dev/input/event*'):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            state = bytearray(size)
+            fcntl.ioctl(fd, request, state, True)
+        finally:
+            os.close(fd)
+    except OSError:
+        continue
+    readable = True
+    word_size = struct.calcsize('L')
+    if int.from_bytes(state[:word_size], sys.byteorder) & (1 << 1):  # KEY_ESC
+        sys.exit(0)
+sys.exit(1 if readable else 2)
+PY
+}
+
+# A held ESC key requests one full charge when the daemon stops on AC.
+handle_ac_fullcharge() {
+    [ "$1" = "1" ] || return 0
+
+    local key_status=0
+    esc_key_is_pressed || key_status=$?
+    case "$key_status" in
+        0)
+            mkdir -p "$RUNDIR" 2>/dev/null || true
+            touch "$RUNDIR/force_full_charge" 2>/dev/null || true
+            CHARGE_FULL_PENDING=1
+            charge_threshold 100
+            echo_debug "power-saver" "ESC held on AC: one-time full charge requested"
+            ;;
+        2)
+            echo_debug "power-saver" "Cannot check ESC key state: python3 or readable input devices unavailable"
+            ;;
+    esac
+}
+
+# Adaptive base charge limit based on learned usage behavior.
+calculate_smart_end_threshold() {
+    # - Frequent deep discharges (<30%) -> 90% (mobile user needs runtime)
+    # - Mostly AC / shallow cycles (>70%) -> 75% (desk user gets maximum longevity)
+    # - Balanced usage -> 80%
+    local deep="${DEEP_DISCHARGE_COUNT:-0}"
+    local shallow="${SHALLOW_CYCLE_COUNT:-0}"
+
+    if [ "$deep" -gt $((shallow + 2)) ]; then
+        echo 90
+    elif [ "$shallow" -gt $((deep + 4)) ]; then
+        echo 75
+    else
+        echo 80
+    fi
+}
+
+# Returns 100 on every X-th charge cycle, otherwise the adaptive smart limit.
+calculate_next_end_threshold() {
+    local next_cycle="$1"
+    local cycle_interval="$2"
+    local smart_base
+    smart_base=$(calculate_smart_end_threshold)
+
+    case "$cycle_interval" in
+        ''|*[!0-9]*|0)
+            echo "$smart_base"
+            return 0
+            ;;
+    esac
+
+    if [ $((next_cycle % cycle_interval)) -eq 0 ]; then
+        echo 100
+    else
+        echo "$smart_base"
+    fi
+}
+
+# Maintain persistent charge-cycle counters, learn mobility patterns,
+# and set the optimal end threshold for the next charge.
+handle_charge_threshold_cycle() {
+    local current_charge_mah="$1"
+    local charge_was_detected="$2"
+    local target_end smart_base current_cap
+
+    CHARGE_CYCLE_COUNT=${CHARGE_CYCLE_COUNT:-0}
+    CHARGE_FULL_PENDING=${CHARGE_FULL_PENDING:-0}
+    DEEP_DISCHARGE_COUNT=${DEEP_DISCHARGE_COUNT:-0}
+    SHALLOW_CYCLE_COUNT=${SHALLOW_CYCLE_COUNT:-0}
+    CHARGE_FULL_INTERVAL=${CHARGE_FULL_INTERVAL:-${PSD_CHARGE_FULL_INTERVAL:-30}}
+
+    case "$CHARGE_FULL_INTERVAL" in
+        ''|*[!0-9]*|0) CHARGE_FULL_INTERVAL=30 ;;
+    esac
+
+    # Check if one-time full charge was requested via CLI or D-Bus
+    if [ -f "$RUNDIR/force_full_charge" ]; then
+        CHARGE_FULL_PENDING=1
+        rm -f "$RUNDIR/force_full_charge" 2>/dev/null || true
+    fi
+
+    current_cap=$(get_battery_capacity)
+    smart_base=$(calculate_smart_end_threshold)
+
+    if [ "$charge_was_detected" = "1" ]; then
+        CHARGE_CYCLE_COUNT=$((CHARGE_CYCLE_COUNT + 1))
+
+        # Learn usage pattern from previous discharge depth
+        if [ "${LAST_MIN_CAPACITY:-100}" -lt 30 ]; then
+            DEEP_DISCHARGE_COUNT=$((DEEP_DISCHARGE_COUNT + 1))
+        elif [ "${LAST_MIN_CAPACITY:-100}" -gt 70 ]; then
+            SHALLOW_CYCLE_COUNT=$((SHALLOW_CYCLE_COUNT + 1))
+        fi
+        LAST_MIN_CAPACITY=100
+
+        # A charge cycle just occurred: if a 100% cycle was pending, clear the flag now
+        if [ "$CHARGE_FULL_PENDING" = "1" ]; then
+            # Full charge cycle completed; return to adaptive smart cap
+            smart_base=$(calculate_smart_end_threshold)
+            charge_threshold "$smart_base"
+            CHARGE_FULL_PENDING=0
+        fi
+    fi
+
+    # Track lowest battery percentage seen during current discharge
+    if [ "$current_cap" -ge 0 ] && [ "$current_cap" -lt "${LAST_MIN_CAPACITY:-100}" ]; then
+        LAST_MIN_CAPACITY="$current_cap"
+    fi
+
+    smart_base=$(calculate_smart_end_threshold)
+    SMART_CHARGE_LIMIT="$smart_base"
+
+    # Decide threshold for the upcoming charge cycle
+    if [ "$CHARGE_FULL_PENDING" = "1" ]; then
+        charge_threshold 100
+    else
+        target_end=$(calculate_next_end_threshold "$((CHARGE_CYCLE_COUNT + 1))" "$CHARGE_FULL_INTERVAL")
+        if [ "$target_end" = "100" ]; then
+            CHARGE_FULL_PENDING=1
+            charge_threshold 100
+        else
+            charge_threshold "$target_end"
+            CHARGE_FULL_PENDING=0
+        fi
+    fi
+
+    SMART_CHARGE_LIMIT=$(calculate_smart_end_threshold)
+
+    # Keep snapshot aligned for the next offline-charge detection
+    if [ -n "$current_charge_mah" ] && [ "$current_charge_mah" -gt 0 ] 2>/dev/null; then
+        last_snapshot_charge_mah="$current_charge_mah"
+        last_snapshot_voltage_mv=$(get_battery_voltage_mv)
+        last_snapshot_timestamp=$(date +%s)
+    fi
+}
+
+manage_wireless_interfaces() {
+    local mode="$1" # "BAT" or "AC"
+
+    radio_to_toggle() {
+        local action="$1"
+        local radio_type="$2"
+        local target_state=""
+        local status_rc
+
+        case "$action" in
+            block) target_state="yes" ;;
+            unblock) target_state="no" ;;
+            *) return 0 ;;
+        esac
+
+        rfkill list "$radio_type" 2>/dev/null | awk -v target_state="$target_state" '
+            /Soft blocked:/ {
+                seen = 1
+                if ($3 != target_state) {
+                    needs_change = 1
+                }
+            }
+            END {
+                if (!seen) {
+                    exit 2
+                }
+                if (needs_change) {
+                    exit 0
+                }
+                exit 1
+            }
+        '
+        status_rc=$?
+
+        case "$status_rc" in
+            0) return 0 ;;
+            1) return 1 ;;
+            *) return 1 ;;
+        esac
+    }
+    
+    toggle_radio_device() {
+        local action="$1"
+        local radio_type="$2"
+
+        command -v rfkill >/dev/null 2>&1 || return 0
+
+        radio_to_toggle "$action" "$radio_type" || return 0
+
+        rfkill "$action" "$radio_type" 2>/dev/null || true
+    }
+
+    # Handle idle timeout for each radio type (Wi-Fi, Bluetooth, WWAN)
+    handle_radio_idle_timeout() {
+        local radio_type="$1"
+        local is_connected="$2"
+        local now idle_since elapsed
+        [ -n "$RUNDIR" ] || RUNDIR=/run/psd
+        local timeout_file="$RUNDIR/${radio_type}_idle_since"
+
+        if [ "$is_connected" -eq 0 ]; then
+            now=$(date +%s)
+            if [ ! -f "$timeout_file" ]; then
+                mkdir -p "$RUNDIR" 2>/dev/null || true
+                printf "%s" "$now" > "$timeout_file"
+                return 0
+            fi
+
+            idle_since=$(cat "$timeout_file" 2>/dev/null)
+            [ -n "$idle_since" ] || idle_since="$now"
+            elapsed=$((now - idle_since))
+
+            if [ "$elapsed" -ge 60 ]; then
+                toggle_radio_device block "$radio_type"
+                rm -f "$timeout_file" 2>/dev/null
+            fi
+        else
+            rm -f "$timeout_file" 2>/dev/null
+        fi
+    }
+    
+    if [ "$mode" = "AC" ]; then
+        # On AC: Always turn everything back on
+        toggle_radio_device unblock wifi
+        toggle_radio_device unblock bluetooth
+        toggle_radio_device unblock wwan
+        rm -f "$RUNDIR/wifi_idle_since" "$RUNDIR/bluetooth_idle_since" "$RUNDIR/wwan_idle_since" 2>/dev/null
+        echo_debug "power-saver" "Wireless: AC mode detected, enabling Wi-Fi/Bluetooth/WWAN"
+    elif [ "$mode" = "BAT" ]; then
+        # On BAT: evaluate each radio independently and disable after idle timeout.
+        local wifi_connected=0
+        if command -v nmcli >/dev/null 2>&1; then
+            nmcli -t -f TYPE,STATE dev 2>/dev/null | grep -q "^wifi:connected$" && wifi_connected=1
+        elif command -v iw >/dev/null 2>&1; then
+            local wlan_if
+            for wlan_if in $(iw dev 2>/dev/null | awk '/Interface/ {print $2}'); do
+                iw dev "$wlan_if" link 2>/dev/null | grep -q "^Connected to" && {
+                    wifi_connected=1
+                    break
+                }
+            done
+        else
+            # Fallback: treat active Wi-Fi default route as connected.
+            ip route show default 2>/dev/null | grep -Eq " dev wl[a-zA-Z0-9._-]+" && wifi_connected=1
+        fi
+
+        # Check Bluetooth active connections.
+        local bt_connected=0
+        if command -v bluetoothctl >/dev/null 2>&1; then
+            bluetoothctl devices Connected 2>/dev/null | grep -q "^Device " && bt_connected=1
+        fi
+
+        # Check WWAN (mobile broadband) active connection where possible.
+        local wwan_connected=0
+        if command -v nmcli >/dev/null 2>&1; then
+            nmcli -t -f TYPE,STATE dev 2>/dev/null | grep -Eq "^(gsm|wwan):connected$" && wwan_connected=1
+        fi
+
+        handle_radio_idle_timeout wifi "$wifi_connected"
+        handle_radio_idle_timeout bluetooth "$bt_connected"
+        handle_radio_idle_timeout wwan "$wwan_connected"
+
+        if [ "$wifi_connected" -eq 0 ] && [ "$bt_connected" -eq 0 ] && [ "$wwan_connected" -eq 0 ]; then
+            echo_debug "power-saver" "Wireless: Inactive radios on BAT, enforcing per-device timeout disable"
+        fi
+    fi
+}
+
+# Resolve desired driver opmode for context/profile.
+resolve_cpu_driver_opmode() {
+    local profile="$1"
+    local switch_type="$2"
+
+    if [ "$switch_type" = "AC" ]; then
+        printf '%s\n' "${CPU_DRIVER_OPMODE_ON_AC:-passive}"
+        return 0
+    else
+        printf '%s\n' "${CPU_DRIVER_OPMODE_ON_BAT:-active}"
+    fi
+}
+
+# Apply CPU driver opmode (active/passive) to available pstate driver.
+apply_cpu_driver_opmode() {
+    local mode="$1"
+    local status_file=""
+    local current_mode
+
+    [ -n "$mode" ] || return 0
+
+    # Keep accepted values strict and predictable.
+    case "$mode" in
+        active|passive) ;;
+        *) return 0 ;;
+    esac
+
+    if [ -f /sys/devices/system/cpu/intel_pstate/status ]; then
+        status_file="/sys/devices/system/cpu/intel_pstate/status"
+    elif [ -f /sys/devices/system/cpu/amd_pstate/status ]; then
+        status_file="/sys/devices/system/cpu/amd_pstate/status"
+    else
+        echo_debug "power-saver" "CPU driver opmode: no writable pstate status interface found"
+        return 0
+    fi
+
+    if [ ! -w "$status_file" ]; then
+        echo_debug "power-saver" "CPU driver opmode: status file not writable: $status_file"
+        return 0
+    fi
+
+    current_mode="$(cat "$status_file" 2>/dev/null)"
+    [ "$current_mode" = "$mode" ] && return 0
+
+    if ! printf "%s" "$mode" > "$status_file" 2>/dev/null; then
+        echo_debug "power-saver" "CPU driver opmode: failed to set '$mode' via $status_file"
+    fi
+}
+
+# Read current kernel control values for CPU, GPU, and platform power management.
+read_sysfs() {
+    intel_pstate_status="$(cat /sys/devices/system/cpu/intel_pstate/status 2>/dev/null)"
+    amd_pstate_status="$(cat /sys/devices/system/cpu/amd_pstate/status 2>/dev/null)"
+    scaling_governor="$(cat /sys/devices/system/cpu/cpufreq/policy*/scaling_governor 2>/dev/null)"
+    scaling_min_freq="$(cat /sys/devices/system/cpu/cpufreq/policy*/scaling_min_freq 2>/dev/null)"
+    scaling_max_freq="$(cat /sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq 2>/dev/null)"
+    energy_policy="$(cat /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference 2>/dev/null)"
+    energy_perf_bias="$(cat /sys/devices/system/cpu/cpu*/power/energy_perf_bias 2>/dev/null)"
+    cpu_driver="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver 2>/dev/null)"
+    cpu_min_perf="$(cat /sys/devices/system/cpu/intel_pstate/min_perf_pct 2>/dev/null)"
+    cpu_max_perf="$(cat /sys/devices/system/cpu/intel_pstate/max_perf_pct 2>/dev/null)"
+    cpu_boost="$(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null)"
+    cpu_no_turbo="$(cat /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null)"
+    cpu_hwp_dyn_boost="$(cat /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost 2>/dev/null)"
+    platform_profile="$(cat /sys/firmware/acpi/platform_profile 2>/dev/null)"
+    pcie_aspm="$(cat /sys/module/pcie_aspm/parameters/policy 2>/dev/null)"
+    nmi_watchdog="$(cat /proc/sys/kernel/nmi_watchdog 2>/dev/null)"
+    mem_sleep_choices_raw="$(cat /sys/power/mem_sleep 2>/dev/null)"
+    mem_sleep="$(extract_active_choice "$mem_sleep_choices_raw")"
+    pcie_aspm="$(extract_active_choice "$pcie_aspm")"
+    laptop_mode="$(cat /proc/sys/vm/laptop_mode 2>/dev/null)"
+    dirty_writeback_centisecs="$(cat /proc/sys/vm/dirty_writeback_centisecs 2>/dev/null)"
+    sata_linkpwr="$(cat /sys/class/scsi_host/host*/link_power_management_policy 2>/dev/null)"
+    disk_scheduler="$(cat /sys/block/*/queue/scheduler 2>/dev/null)"
+    amd_dpm_perf_level="$(cat /sys/class/drm/card?/device/power_dpm_force_performance_level 2>/dev/null)"
+    amd_abm_level="$(cat /sys/class/drm/card?/*-eDP*/amdgpu/panel_power_savings 2>/dev/null)"
+    intel_gpu_power_profile="$(cat /sys/class/drm/card?/device/tile*/gt*/freq*/power_profile 2>/dev/null)"
+}
+
+# Build profile_* variables based on available kernel options and defaults.
+build_profile() {
+    local profile="$1"
+
+    cpu_driver="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver 2>/dev/null)"
+    dirty_expire_centisecs="$(cat /proc/sys/vm/dirty_expire_centisecs 2>/dev/null)"
+    xfs_age_buffer_centisecs="$(cat /proc/sys/fs/xfs/age_buffer_centisecs 2>/dev/null)"
+    xfs_xfssyncd_centisecs="$(cat /proc/sys/fs/xfs/xfssyncd_centisecs 2>/dev/null)"
+    intel_gpu_power_profile="$(cat /sys/class/drm/card?/device/tile*/gt*/freq*/power_profile 2>/dev/null)"
+
+    # Detect available options and build daemon-internal profile sets.
+    local gov_choices epp_choices platform_choices pcie_choices mem_sleep_choices
+    local sata_choices disk_sched_choices
+    local has_nvme=0 dev
+    local cpuinfo_min_freq cpuinfo_max_freq freq_span
+    local prf_max_freq bal_max_freq sav_max_freq
+    local amd_dpm_choices
+
+    gov_choices="$(cat /sys/devices/system/cpu/cpufreq/policy*/scaling_available_governors 2>/dev/null)"
+    platform_choices="$(cat /sys/firmware/acpi/platform_profile_choices 2>/dev/null)"
+    epp_choices="$(cat /sys/devices/system/cpu/cpufreq/policy*/energy_performance_available_preferences 2>/dev/null)"
+    pcie_choices="$(cat /sys/module/pcie_aspm/parameters/policy 2>/dev/null)"
+    mem_sleep_choices="$mem_sleep_choices_raw"
+    sata_choices="$sata_linkpwr"
+    disk_sched_choices="$disk_scheduler"
+    amd_dpm_choices="$amd_dpm_perf_level"
+
+    # If at least one NVMe device is present, force scheduler 'none' for all profiles.
+    for dev in /sys/block/nvme*; do
+        [ -e "$dev" ] || continue
+        has_nvme=1
+        break
+    done
+
+    # CPU frequency min/max based on hardware range when available.
+    cpuinfo_min_freq="$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_min_freq 2>/dev/null)"
+    cpuinfo_max_freq="$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq 2>/dev/null)"
+
+    if [ -n "$cpuinfo_min_freq" ] && [ -n "$cpuinfo_max_freq" ] && [ "$cpuinfo_max_freq" -gt "$cpuinfo_min_freq" ] 2>/dev/null; then
+        freq_span=$((cpuinfo_max_freq - cpuinfo_min_freq))
+        prf_max_freq=$cpuinfo_max_freq
+        bal_max_freq=$cpuinfo_max_freq #$((cpuinfo_min_freq + (freq_span * 90 / 100)))
+        sav_max_freq=$cpuinfo_max_freq #$((cpuinfo_min_freq + (freq_span * 80 / 100)))
+    fi
+
+    case "$profile" in
+        SAV)
+            profile_sav_platform_profile="$(pick_first_available "$platform_choices" low-power cool quiet balanced balanced-performance performance)"
+            profile_sav_pcie_aspm="$(pick_first_available "$pcie_choices" powersupersave powersave default performance)"
+            profile_sav_scaling_governor="$(pick_first_available "$gov_choices" powersave schedutil ondemand performance)"
+            profile_sav_energy_policy="$(pick_first_available "$epp_choices" power balance_power default balance_performance performance dynamic)"
+            profile_sav_energy_perf_bias=15
+            profile_sav_cpu_min_perf=0
+            profile_sav_cpu_max_perf=100
+            profile_sav_cpu_boost=0
+            profile_sav_cpu_no_turbo=1
+            profile_sav_cpu_hwp_dyn_boost=0
+            profile_sav_scaling_min_freq="$cpuinfo_min_freq"
+            profile_sav_scaling_max_freq="$sav_max_freq"
+            profile_sav_mem_sleep="$(pick_first_available "$mem_sleep_choices" deep s2idle)"
+            profile_sav_nmi_watchdog=0
+
+            if kernel_gt_7_0; then
+                profile_sav_laptop_mode=""
+            else
+                profile_sav_laptop_mode=5
+            fi
+
+            profile_sav_dirty_centisecs=6000
+            profile_sav_dirty_ex_centisecs=$((profile_sav_dirty_centisecs * 2))
+            profile_sav_sata_linkpwr="$(pick_first_available "$sata_choices" min_power med_power_with_dipm medium_power max_performance)"
+            
+            if [ "$has_nvme" -eq 1 ]; then
+                profile_sav_disk_scheduler="none"
+            else
+                profile_sav_disk_scheduler="$(pick_first_available "$disk_sched_choices" bfq mq-deadline none kyber deadline cfq)"
+            fi
+
+            profile_sav_intel_gpu_power_profile="$(printf '%s\n' "$intel_gpu_power_profile" | awk 'NF {print; exit}')"
+            profile_sav_amd_dpm_perf_level="$(pick_first_available "$amd_dpm_choices" auto low high)"
+            profile_sav_amd_abm_level=3
+            ;;
+        BAL)
+            profile_bal_platform_profile="$(pick_first_available "$platform_choices" balanced balanced-performance performance low-power cool quiet)"
+            profile_bal_pcie_aspm="$(pick_first_available "$pcie_choices" powersave default performance powersupersave)"
+            profile_bal_scaling_governor="$(pick_first_available "$gov_choices" schedutil ondemand powersave performance)"
+            profile_bal_energy_policy="$(pick_first_available "$epp_choices" balance_power balance_performance default performance power dynamic)"
+            profile_bal_energy_perf_bias=6
+            profile_bal_cpu_min_perf=0
+            profile_bal_cpu_max_perf=100
+            profile_bal_cpu_boost=1
+            profile_bal_cpu_no_turbo=0
+            profile_bal_cpu_hwp_dyn_boost=1
+            profile_bal_scaling_min_freq="$cpuinfo_min_freq"
+            profile_bal_scaling_max_freq="$bal_max_freq"
+            profile_bal_mem_sleep="$(pick_first_available "$mem_sleep_choices" s2idle deep)"
+            profile_bal_nmi_watchdog=0
+            
+            if kernel_gt_7_0; then
+                profile_bal_laptop_mode=""
+            else
+                profile_bal_laptop_mode=2
+            fi            
+   
+            profile_bal_dirty_centisecs=3000
+            profile_bal_dirty_ex_centisecs=$((profile_bal_dirty_centisecs * 2))
+            profile_bal_sata_linkpwr="$(pick_first_available "$sata_choices" med_power_with_dipm medium_power min_power max_performance)"
+            
+            if [ "$has_nvme" -eq 1 ]; then
+                profile_bal_disk_scheduler="none"
+            else
+                profile_bal_disk_scheduler="$(pick_first_available "$disk_sched_choices" mq-deadline bfq kyber none deadline cfq)"
+            fi
+                       
+            profile_bal_intel_gpu_power_profile="$(printf '%s\n' "$intel_gpu_power_profile" | awk 'NF {print; exit}')"
+            profile_bal_amd_dpm_perf_level="$(pick_first_available "$amd_dpm_choices" auto high low)"
+            profile_bal_amd_abm_level=1            
+            ;;
+        PRF)
+            profile_prf_platform_profile="$(pick_first_available "$platform_choices" performance balanced-performance balanced low-power cool quiet)"
+            profile_prf_pcie_aspm="$(pick_first_available "$pcie_choices" performance default powersave powersupersave)"
+            profile_prf_scaling_governor="$(pick_first_available "$gov_choices" performance schedutil ondemand powersave)"
+            profile_prf_energy_policy="$(pick_first_available "$epp_choices" performance balance_performance default balance_power power dynamic)"
+            profile_prf_energy_perf_bias=0
+            profile_prf_cpu_min_perf=20
+            profile_prf_cpu_max_perf=100
+            profile_prf_cpu_boost=1
+            profile_prf_cpu_no_turbo=0
+            profile_prf_cpu_hwp_dyn_boost=1
+            profile_prf_scaling_min_freq="$cpuinfo_min_freq"
+            profile_prf_scaling_max_freq="$prf_max_freq"
+            profile_prf_mem_sleep="$(pick_first_available "$mem_sleep_choices" s2idle deep)"
+            profile_prf_nmi_watchdog=0
+            
+            if kernel_gt_7_0; then
+                profile_prf_laptop_mode=""
+            else
+                profile_prf_laptop_mode=0
+            fi
+
+            profile_prf_dirty_centisecs=1500
+            profile_prf_dirty_ex_centisecs=$((profile_prf_dirty_centisecs * 2))
+            profile_prf_sata_linkpwr="$(pick_first_available "$sata_choices" max_performance med_power_with_dipm medium_power min_power)"
+            
+            if [ "$has_nvme" -eq 1 ]; then
+                profile_prf_disk_scheduler="none"
+            else
+                profile_prf_disk_scheduler="$(pick_first_available "$disk_sched_choices" mq-deadline kyber none bfq deadline cfq)"
+            fi
+             
+            profile_prf_intel_gpu_power_profile="$(printf '%s\n' "$intel_gpu_power_profile" | awk 'NF {print; exit}')"
+            profile_prf_amd_dpm_perf_level="$(pick_first_available "$amd_dpm_choices" high auto low)" 
+            profile_prf_amd_abm_level=0
+            ;;
+    esac
+}
+
+# Read PM QoS constraints from active applications
+get_pm_qos_requirement() {
+    # Lower latency constraint = higher performance requirement
+    #
+    # Returns lag_score equivalent (0-100) based on minimum CPU DMA latency constraint:
+    #   >100µs = idle states allowed → SAV zone (0-25)
+    #   10-100µs = limited idle → BAL zone (50)
+    #   <10µs = no idle → PRF zone (85)
+    #   -1 = not available (PM QoS not supported/accessible)
+    
+    local pmqos_file="/dev/cpu_dma_latency"
+    local constraint=0
+
+    if [ ! -f "$pmqos_file" ]; then
+        echo -1
+        return 0
+    fi
+
+    local constraint_raw
+    if constraint_raw=$(od -An -tu4 -N4 "$pmqos_file" 2>/dev/null) && [ -n "$constraint_raw" ]; then
+        constraint=$((constraint_raw))
+    else
+        echo -1
+        return 0
+    fi
+
+    # Map latency constraint to lag_score
+    # Heuristic: lower latency = higher performance demand
+    if [ "$constraint" -gt 100000 ]; then
+        # >100ms: minimal constraint, allow aggressive power saving
+        echo 15
+    elif [ "$constraint" -gt 10000 ]; then
+        # 10-100ms: moderate constraint, balanced mode adequate
+        echo 50
+    else
+        # <10ms: strict latency requirement, force performance
+        echo 85
+    fi
+}
+
+# Read current battery charge in milliamp-hours (mAh)
+get_battery_charge_mah() {
+    local bat_dir charge
+    
+    local bat_dir=""
+    for d in /sys/class/power_supply/BAT*; do
+        if [ -d "$d" ]; then
+            bat_dir="$d"
+            break
+        fi
+    done
+
+    if [ -n "$bat_dir" ] && [ -f "$bat_dir/charge_now" ]; then
+        charge=$(cat "$bat_dir/charge_now" 2>/dev/null)
+        if [ -n "$charge" ] && [ "$charge" -ge 0 ]; then
+            # Convert µAh to mAh (divide by 1000)
+            echo "$((charge / 1000))"
+            return 0
+        fi
+    fi
+    
+    # Fallback: try energy_now / voltage if charge not available
+    if [ -n "$bat_dir" ] && [ -f "$bat_dir/energy_now" ] && [ -f "$bat_dir/voltage_now" ]; then
+        local energy voltage
+        energy=$(cat "$bat_dir/energy_now" 2>/dev/null)
+        voltage=$(cat "$bat_dir/voltage_now" 2>/dev/null)
+        if [ -n "$energy" ] && [ -n "$voltage" ] && [ "$voltage" -gt 0 ]; then
+            # energy (µWh) / voltage (µV) = charge (mAh)
+            # shellcheck disable=SC2017
+            echo "$(( (energy * 1000) / voltage ))"
+            return 0
+        fi
+    fi
+    
+    echo -1
+}
+
+# Read battery full charge capacity in mAh
+get_battery_charge_full_mah() {    
+    local bat_dir charge_full
+    
+    local bat_dir=""
+    for d in /sys/class/power_supply/BAT*; do
+        if [ -d "$d" ]; then
+            bat_dir="$d"
+            break
+        fi
+    done
+
+    if [ -n "$bat_dir" ] && [ -f "$bat_dir/charge_full" ]; then
+        charge_full=$(cat "$bat_dir/charge_full" 2>/dev/null)
+        if [ -n "$charge_full" ] && [ "$charge_full" -ge 0 ]; then
+            echo "$((charge_full / 1000))"
+            return 0
+        fi
+    fi
+    
+    echo -1
+}
+
+# Read battery degradation (wear level) as percentage.
+get_battery_degradation_pct() {
+    local bat_dir=""
+    local full_now=""
+    local full_design=""
+    local wear_x10
+
+    for d in /sys/class/power_supply/BAT*; do
+        if [ -d "$d" ]; then
+            bat_dir="$d"
+            break
+        fi
+    done
+
+    [ -n "$bat_dir" ] || {
+        echo "N/A"
+        return 0
+    }
+
+    if [ -f "$bat_dir/charge_full" ] && [ -f "$bat_dir/charge_full_design" ]; then
+        full_now=$(cat "$bat_dir/charge_full" 2>/dev/null)
+        full_design=$(cat "$bat_dir/charge_full_design" 2>/dev/null)
+    elif [ -f "$bat_dir/energy_full" ] && [ -f "$bat_dir/energy_full_design" ]; then
+        full_now=$(cat "$bat_dir/energy_full" 2>/dev/null)
+        full_design=$(cat "$bat_dir/energy_full_design" 2>/dev/null)
+    else
+        echo "N/A"
+        return 0
+    fi
+
+    case "$full_now" in
+        ''|*[!0-9]*) echo "N/A"; return 0 ;;
+    esac
+    case "$full_design" in
+        ''|*[!0-9]*) echo "N/A"; return 0 ;;
+    esac
+
+    if [ "$full_design" -le 0 ]; then
+        echo "N/A"
+        return 0
+    fi
+
+    # Clamp to avoid negative wear if firmware reports slightly higher full capacity.
+    if [ "$full_now" -gt "$full_design" ]; then
+        full_now="$full_design"
+    fi
+
+    wear_x10=$(((full_design - full_now) * 1000 / full_design))
+    [ "$wear_x10" -lt 0 ] && wear_x10=0
+
+    printf "%s.%s%%\n" "$((wear_x10 / 10))" "$((wear_x10 % 10))"
+}
+
+# Read battery voltage in millivolts
+get_battery_voltage_mv() {    
+    local bat_dir voltage
+    
+    local bat_dir=""
+    for d in /sys/class/power_supply/BAT*; do
+        if [ -d "$d" ]; then
+            bat_dir="$d"
+            break
+        fi
+    done
+    
+    if [ -n "$bat_dir" ] && [ -f "$bat_dir/voltage_now" ]; then
+        voltage=$(cat "$bat_dir/voltage_now" 2>/dev/null)
+        if [ -n "$voltage" ] && [ "$voltage" -ge 0 ]; then
+            # Convert µV to mV (divide by 1000)
+            echo "$((voltage / 1000))"
+            return 0
+        fi
+    fi
+    
+    # Fallback: battery voltage ~12V
+    echo 12000
+}
+
+# Format energy value with appropriate unit (Wh or mWh)
+format_energy_value() {    
+    local wh="$1"
+    
+    if [ -z "$wh" ] || [ "$(printf '%s\n' "$wh <= 0" | bc 2>/dev/null || echo "0")" -eq 1 ]; then
+        echo "0.00 Wh"
+        return 0
+    fi
+    
+    # Check if >= 0.01 Wh; if so, use Wh unit
+    if [ "$(printf '%s\n' "$wh >= 0.01" | bc 2>/dev/null || echo "0")" -eq 1 ]; then
+        printf "%.2f Wh" "$wh"
+    else
+        # Convert to mWh (1 Wh = 1000 mWh) with 2 decimals
+        local mwh
+        mwh=$(printf 'scale=2; %s * 1000\n' "$wh" | bc -l 2>/dev/null || echo "0.00")
+        printf "%.2f mWh" "$mwh"
+    fi
+}
+
+# Format duration in seconds to human-readable format   
+format_duration() {
+    local total_seconds="$1"
+    local days hours minutes seconds
+    
+    if [ -z "$total_seconds" ] || [ "$total_seconds" -lt 0 ]; then
+        echo "0 seconds"
+        return 0
+    fi
+    
+    days=$((total_seconds / 86400))
+    hours=$(((total_seconds % 86400) / 3600))
+    minutes=$(((total_seconds % 3600) / 60))
+    seconds=$((total_seconds % 60))
+    
+    local result=""
+    
+    [ "$days" -gt 0 ] && result="$result $days day$([ "$days" -eq 1 ] || echo "s")"
+    [ "$hours" -gt 0 ] && result="$result $hours hour$([ "$hours" -eq 1 ] || echo "s")"
+    [ "$minutes" -gt 0 ] && result="$result $minutes minute$([ "$minutes" -eq 1 ] || echo "s")"
+    [ "$seconds" -gt 0 ] && result="$result $seconds second$([ "$seconds" -eq 1 ] || echo "s")"
+    
+    # If total_seconds is 0, return "0 seconds"
+    [ -z "$result" ] && result=" 0 seconds"
+    
+    printf '%s\n' "$result" | sed 's/^ //'
+}
+
+# Calculate energy consumption in Wh from charge difference in mAh and voltage in mV
+calculate_energy_from_charge_diff() {    
+    local charge_diff_mah="$1"
+    local voltage_mv="${2:-$(get_battery_voltage_mv)}"
+    
+    if [ -z "$charge_diff_mah" ] || [ "$(printf '%s\n' "$charge_diff_mah <= 0" | bc 2>/dev/null || echo "0")" -eq 1 ]; then
+        echo "0.000000"
+        return 0
+    fi
+
+    printf 'scale=6; %s * %s / 1000000\n' "$charge_diff_mah" "$voltage_mv" | bc -l 2>/dev/null || echo "0.000000"
+}
+
+# Update cumulative energy consumption by checking battery charge vs last snapshot
+update_cumulative_energy() {    
+    # Initialize snapshot if not yet set (first daemon run)
+    if [ -z "$last_snapshot_timestamp" ] || [ "$last_snapshot_timestamp" -eq 0 ]; then
+        last_snapshot_timestamp=$(date +%s)
+        last_snapshot_charge_mah=$(get_battery_charge_mah)
+        last_snapshot_voltage_mv=$(get_battery_voltage_mv)
+        echo_debug "power-saver" "Energy snapshot init: charge=$last_snapshot_charge_mah mAh, voltage=$last_snapshot_voltage_mv mV"
+        return 0
+    fi
+    
+    # Initialize cumulative values with defaults if not set (6 decimals for internal precision)
+    cumulative_energy_sav_wh=${cumulative_energy_sav_wh:-0.000000}
+    cumulative_energy_bal_wh=${cumulative_energy_bal_wh:-0.000000}
+    cumulative_energy_prf_wh=${cumulative_energy_prf_wh:-0.000000}
+    
+    # Calculate energy consumed since last measured state
+    local current_charge_mah
+    current_charge_mah=$(get_battery_charge_mah)
+    
+    # Check if battery is charging (current > snapshot)
+    if [ "$current_charge_mah" -gt "$last_snapshot_charge_mah" ]; then
+        # Battery has been charged - snapshot was from BEFORE charging        
+        last_snapshot_charge_mah=$current_charge_mah
+        last_snapshot_voltage_mv=$(get_battery_voltage_mv)
+        last_snapshot_timestamp=$(date +%s)  # Update timestamp for fresh tracking cycle
+        echo_debug "power-saver" "Energy: Battery recharged (current=$current_charge_mah mAh, old_snapshot used to be lower) - restarting from new charge"
+        return 0
+    fi
+    
+    if [ "$current_charge_mah" -gt 0 ] && [ "$current_charge_mah" -lt "$last_snapshot_charge_mah" ]; then
+        # Battery charge has decreased (valid discharge)
+        local charge_diff_mah
+        charge_diff_mah=$((last_snapshot_charge_mah - current_charge_mah))
+        
+        # Use lowercase variables if uppercase not set (handles first-run cases)
+        local local_time_sav="${TIME_SECONDS_IN_SAV:-${time_seconds_in_sav:-0}}"
+        local local_time_bal="${TIME_SECONDS_IN_BAL:-${time_seconds_in_bal:-0}}"
+        local local_time_prf="${TIME_SECONDS_IN_PRF:-${time_seconds_in_prf:-0}}"
+        
+        local total_time
+        total_time=$((local_time_sav + local_time_bal + local_time_prf))
+
+        echo_debug "power-saver" "Energy calc: charge_diff=$charge_diff_mah mAh, total_time=$total_time sec, SAV=$local_time_sav BAL=$local_time_bal PRF=$local_time_prf"
+        
+        if [ "$total_time" -gt 0 ]; then
+            # Distribute charge diff proportionally by time spent in each profile
+            if [ "$local_time_sav" -gt 0 ]; then
+                local charge_sav
+                charge_sav=$(printf 'scale=6; %s * %s / %s\n' "$charge_diff_mah" "$local_time_sav" "$total_time" | bc -l 2>/dev/null || echo "0.000000")
+                local energy_interval_sav
+                energy_interval_sav=$(calculate_energy_from_charge_diff "$charge_sav" "$last_snapshot_voltage_mv")
+                cumulative_energy_sav_wh=$(printf 'scale=6; %s + %s\n' "$cumulative_energy_sav_wh" "$energy_interval_sav" | bc -l 2>/dev/null || printf '%s\n' "$cumulative_energy_sav_wh")
+            fi
+            if [ "$local_time_bal" -gt 0 ]; then
+                local charge_bal
+                charge_bal=$(printf 'scale=6; %s * %s / %s\n' "$charge_diff_mah" "$local_time_bal" "$total_time" | bc -l 2>/dev/null || echo "0.000000")
+                local energy_interval_bal
+                energy_interval_bal=$(calculate_energy_from_charge_diff "$charge_bal" "$last_snapshot_voltage_mv")
+                cumulative_energy_bal_wh=$(printf 'scale=6; %s + %s\n' "$cumulative_energy_bal_wh" "$energy_interval_bal" | bc -l 2>/dev/null || printf '%s\n' "$cumulative_energy_bal_wh")
+            fi
+            if [ "$local_time_prf" -gt 0 ]; then
+                local charge_prf
+                charge_prf=$(printf 'scale=6; %s * %s / %s\n' "$charge_diff_mah" "$local_time_prf" "$total_time" | bc -l 2>/dev/null || echo "0.000000")
+                local energy_interval_prf
+                energy_interval_prf=$(calculate_energy_from_charge_diff "$charge_prf" "$last_snapshot_voltage_mv")
+                cumulative_energy_prf_wh=$(printf 'scale=6; %s + %s\n' "$cumulative_energy_prf_wh" "$energy_interval_prf" | bc -l 2>/dev/null || printf '%s\n' "$cumulative_energy_prf_wh")
+            fi
+            
+            echo_debug "power-saver" "Energy updated: SAV=${cumulative_energy_sav_wh} BAL=${cumulative_energy_bal_wh} PRF=${cumulative_energy_prf_wh}"
+            
+            # Update snapshot charge for next calculation (but NOT timestamp - that stays constant!)
+            last_snapshot_charge_mah=$current_charge_mah
+        fi
+    fi
+}
+
+# Start scx_p2dq scheduler with appropriate flags
+start_scx_p2dq() {
+    [ -n "$RUNDIR" ] || RUNDIR=/run/psd
+    
+    # Flag generation for scx_p2dq:
+    local p2dq_flags="-a -r 5 -y -f -k --single-llc-fast-path --enable-pelt true --min-nr-queued-pick2 4 --keep-running --cpu-priority true --latency-priority --dhq-enabled true"
+    
+    # Check whether this is an AMD CPU
+    if [ -f /proc/cpuinfo ] && grep -qi "AuthenticAMD" /proc/cpuinfo; then
+        # AMD EAS (Energy Aware Scheduling), significantly more efficient than CFS
+        p2dq_flags="$p2dq_flags --enable-eas true"
+    fi
+
+    # Kernel-Feature Check: Check for sched_ext support (Kernel 6.11+)
+    if [ ! -d "/sys/kernel/sched_ext" ]; then
+        echo_debug "power-saver" "INFO: sched_ext not supported by kernel, falling back to default scheduler."
+        return 1
+    fi
+
+    # Start scheduler directly without shell re-parsing.
+    # shellcheck disable=SC2086
+    set -- $p2dq_flags
+    if scx_p2dq "$@" 2>/dev/null &
+    then
+        mkdir -p "$RUNDIR" 2>/dev/null || true
+        printf "%s\n" "$!" > "$RUNDIR/scx_p2dq.pid" 2>/dev/null || true
+        return 0
+    else
+        return 1
+    fi
+}
+
+# Check if scx_p2dq is running and matches the expected process name
+check_scx_p2dq_running() {
+    local scx_pidfile="$RUNDIR/scx_p2dq.pid"
+    local scx_pid scx_comm
+
+    if [ -f "$scx_pidfile" ]; then
+        scx_pid=$(cat "$scx_pidfile" 2>/dev/null)
+
+        case "$scx_pid" in
+            ''|*[!0-9]*|0)
+                ;;
+            *)
+                if kill -0 "$scx_pid" 2>/dev/null &&
+                   [ -e "/proc/$scx_pid/exe" ] &&
+                   IFS= read -r scx_comm < "/proc/$scx_pid/comm" &&
+                   [ "$scx_comm" = "scx_p2dq" ]; then
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+
+    start_scx_p2dq
+}
+
+# Stop scx_p2dq gracefully, or fall back to default kernel scheduler
+stop_scx_p2dq() {
+    local scx_pidfile="$RUNDIR/scx_p2dq.pid"
+    
+    if [ -f "$scx_pidfile" ]; then
+        local scx_pid
+        scx_pid=$(cat "$scx_pidfile" 2>/dev/null)
+        if [ -n "$scx_pid" ]; then
+            kill -TERM "$scx_pid" 2>/dev/null || true
+        fi
+        rm -f "$scx_pidfile" 2>/dev/null || true
+    else
+        pkill -TERM -f scx_p2dq 2>/dev/null || true
+    fi
+    
+    echo_debug "power-saver" "scx_p2dq stopped"
+}
+
+is_valid_profile_name() {
+    case "$1" in
+        SAV|BAL|PRF) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_valid_pattern_index() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+        *) [ "$1" -gt 0 ] 2>/dev/null ;;
+    esac
+}
+
+is_valid_score_sequence() {
+    local seq="$1"
+    local old_ifs score
+
+    case "$seq" in
+        ''|*[!0-9,]*|,*|*,|*,,*) return 1 ;;
+    esac
+
+    old_ifs="$IFS"
+    IFS=','
+    # shellcheck disable=SC2086
+    set -- $seq
+    IFS="$old_ifs"
+
+    [ "$#" -gt 0 ] || return 1
+
+    for score in "$@"; do
+        case "$score" in
+            ''|*[!0-9]*) return 1 ;;
+        esac
+        [ "$score" -ge 0 ] 2>/dev/null || return 1
+        [ "$score" -le 100 ] 2>/dev/null || return 1
+    done
+
+    return 0
+}
+
+# Set PM QoS resume latency constraints for all CPUs
+set_pm_qos_constraints() {
+    # Parameters:
+    #   $1 = constraint value in microseconds (positive int) or "no_constraint" (-1)
+    #
+    # Profile recommendations:
+    #   PRF:  100µs  (strict latency, no deep idle states)
+    #   BAL: 10000µs (moderate restrictions, allow some idle states)
+    #   SAV:100000µs (minimal restrictions, allow all states)
+    
+    local constraint="$1"
+    local cpu_count=0
+    local success=0
+    local failed=0
+    
+    # Find all CPU power directories
+    for cpu_dir in /sys/devices/system/cpu/cpu*/power/pm_qos_resume_latency_us; do
+        if [ -f "$cpu_dir" ] && [ -w "$cpu_dir" ]; then
+            if [ "$constraint" = "no_constraint" ]; then
+                # -1 clears all constraints
+                printf "%s" -1 > "$cpu_dir" 2>/dev/null && success=$((success + 1)) || failed=$((failed + 1))
+            else
+                # Write positive constraint value
+                printf "%s" "$constraint" > "$cpu_dir" 2>/dev/null && success=$((success + 1)) || failed=$((failed + 1))
+            fi
+            cpu_count=$((cpu_count + 1))
+        fi
+    done
+    
+    if [ "$cpu_count" -gt 0 ]; then
+        if [ "$failed" -eq 0 ]; then
+            [ "$constraint" = "no_constraint" ] && constraint="-1"
+        else
+            echo_debug "power-saver" "PM QoS constraints: partial failure ($success/$cpu_count CPUs updated, $failed failed)"
+        fi
+    else
+        echo_debug "power-saver" "PM QoS constraints: no writable sysfs files found (need root)"
+    fi
+}
+
+# Set CPU idle governor with fallback strategy
+set_idle_governor() {
+    local cpuidle_dir="/sys/devices/system/cpu/cpuidle"
+    local current_governor="" new_governor=""
+
+    # Check if cpuidle sysfs interface exists
+    if [ ! -d "$cpuidle_dir" ]; then
+        echo_debug "power-saver" "Idle governor: cpuidle sysfs not available"
+        return 0
+    fi
+
+    # Read current governor
+    if [ -f "$cpuidle_dir/current_governor" ]; then
+        current_governor=$(cat "$cpuidle_dir/current_governor" 2>/dev/null)
+    fi
+
+    # Determine which governor to set
+    new_governor=""
+
+    # Try TEO first (preferred for modern systems, Linux 5.7+)
+    if [ -f "$cpuidle_dir/current_governor" ]; then
+        if grep -q "teo" "$cpuidle_dir/available_governors" 2>/dev/null; then
+            new_governor="teo"
+        elif grep -q "menu" "$cpuidle_dir/available_governors" 2>/dev/null; then
+            # Fallback to MENU if TEO not available
+            new_governor="menu"
+        fi
+    fi
+
+    # If no governor could be selected, keep current
+    if [ -z "$new_governor" ]; then
+        echo_debug "power-saver" "Idle governor: neither teo nor menu available, keeping $current_governor"
+        return 0
+    fi
+
+    # Skip if already using the desired governor
+    if [ "$current_governor" = "$new_governor" ]; then
+        return 0
+    fi
+
+    # Try to set the new governor
+    if printf "%s" "$new_governor" > "$cpuidle_dir/current_governor" 2>/dev/null; then
+        return 0
+    else
+        echo_debug "power-saver" "Idle governor: failed to switch to $new_governor (need root?)"
+    fi
+}
+
+# Apply VM/Memory kernel parameters for power efficiency
+optimize_vm_parameters() {    
+    local param value sysctl_file current_value
+    local success=0 failed=0
+        
+    vm_params="page-cluster:0 stat_interval:60 watermark_boost_factor:0"
+    
+    for param_pair in $vm_params; do
+        param="${param_pair%:*}"
+        value="${param_pair#*:}"
+        sysctl_file="/proc/sys/vm/$param"
+        
+        # Check if parameter exists and is writable
+        if [ ! -f "$sysctl_file" ]; then
+            echo_debug "power-saver" "VM optimization: $param not available"
+            continue
+        fi
+        
+        if [ ! -w "$sysctl_file" ]; then
+            echo_debug "power-saver" "VM optimization: $param not writable"
+            failed=$((failed + 1))
+            continue
+        fi
+        
+        # Read current value to avoid redundant writes
+        current_value=$(cat "$sysctl_file" 2>/dev/null)
+        
+        if [ "$current_value" = "$value" ]; then
+            success=$((success + 1))
+            continue
+        fi
+        
+        # Try to set the parameter
+        if printf "%s" "$value" > "$sysctl_file" 2>/dev/null; then
+            success=$((success + 1))
+        else
+            echo_debug "power-saver" "VM optimization: failed to set $param=$value"
+            failed=$((failed + 1))
+        fi
+    done
+    
+    if [ "$failed" -gt 0 ]; then
+        echo_debug "power-saver" "VM optimization: $success/$((success + failed)) parameters applied"
+    fi
+}
+
+enable_favordynmods() {        
+    [ -x /usr/bin/systemctl ] || return 0
+    # Enable favordynmods for faster cgroup modifications (cpuset.cpus updates)  
+    mount -o remount,favordynmods /sys/fs/cgroup
+}
+
+# Enable cpuset controller in cgroup hierarchy
+enable_cgroup_controller() {        
+    [ -x /usr/bin/systemctl ] || return 0
+    
+    local cgroup_path
+    local cgroup_dir
+    
+    # Try to enable in root cgroup first (if supported)
+    if [ -w "/sys/fs/cgroup/cgroup.subtree_control" ]; then
+        printf "%s" "+cpuset +io" > "/sys/fs/cgroup/cgroup.subtree_control" 2>/dev/null
+    fi
+    
+    # Then enable in process-specific cgroup
+    cgroup_path=$(sed -e 's/^[0-9]*:[^:]*://' /proc/self/cgroup 2>/dev/null)
+    if [ -n "$cgroup_path" ] && [ "$cgroup_path" != "/" ]; then
+        cgroup_dir="/sys/fs/cgroup${cgroup_path}"
+        if [ -w "${cgroup_dir}/cgroup.subtree_control" ]; then
+            printf "%s" "+cpuset +io" > "${cgroup_dir}/cgroup.subtree_control" 2>/dev/null
+        fi
+    fi
+}
+
+LAST_CPU_MASK=""
+
+# Write CPU mask to cpuset.cpus for both system.slice and user.slice
+write_cpuset_mask() {
+    local cpu_mask="$1"
+    local success=0
+
+    enable_cgroup_controller  # Ensure cgroup controller is enabled before writing masks
+
+    # Check if the desired mask is already set to avoid unnecessary writes (and potential overhead)
+    if [ "$(printf '%s\n' "$cpu_mask" | tr -d ',-')" = "$(printf '%s\n' "$LAST_CPU_MASK" | tr -d ',-')" ]; then
+        return 0
+    else
+        if [ -w "/sys/fs/cgroup/system.slice/cpuset.cpus" ]; then
+            if printf "%s" "$cpu_mask" > "/sys/fs/cgroup/system.slice/cpuset.cpus" 2>/dev/null; then
+                success=1
+            fi
+        fi 
+
+        if [ -w "/sys/fs/cgroup/user.slice/cpuset.cpus" ]; then
+            if printf "%s" "$cpu_mask" > "/sys/fs/cgroup/user.slice/cpuset.cpus" 2>/dev/null; then
+                success=1
+            fi
+        fi
+
+        if [ "$success" -eq 1 ]; then
+            LAST_CPU_MASK="$cpu_mask"
+        fi
+    fi
+}
+
+SAV_ALL_CORES_ACTIVE=0
+
+# SAV-only progressive core scaling based on workload with E-Core & SMT-aware topology
+scale_cpu_cores_sav() {
+    local workload="${1:-0}"
+    local cpu_online_dir="/sys/devices/system/cpu"
+    local total_cores=0
+    local active_cores=0
+    local primary_pairs=""
+    local secondary_threads=""
+    local seen_cores=""
+    local cpu_dir cpu_num siblings_file siblings first_sibling sib
+    local cap_file freq_file capacity
+
+    for cpu_dir in "$cpu_online_dir"/cpu[0-9]*; do
+        [ -d "$cpu_dir" ] || continue
+
+        cpu_num="${cpu_dir##*cpu}"
+        siblings_file="$cpu_dir/topology/thread_siblings_list"
+        [ -f "$siblings_file" ] || continue
+
+        # Count total and active cores
+        if [ -f "$cpu_dir/online" ]; then
+            total_cores=$((total_cores + 1))
+            if [ "$(cat "$cpu_dir/online" 2>/dev/null)" = "1" ]; then
+                active_cores=$((active_cores + 1))
+            fi
+        elif [ "$cpu_num" = "0" ]; then
+            total_cores=$((total_cores + 1))
+            active_cores=$((active_cores + 1))
+        fi
+
+        # Read siblings list to identify primary vs secondary threads
+        siblings=$(tr ',-' ' ' < "$siblings_file" 2>/dev/null)
+        first_sibling=""
+        for sib in $siblings; do
+            first_sibling="$sib"
+            break
+        done
+
+        # Skip if we already processed this physical core
+        case " $seen_cores " in
+            *" $first_sibling "*) continue ;;
+        esac
+        seen_cores="$seen_cores $first_sibling "
+
+        # Determine core capacity/frequency to prioritize E-Cores on hybrid CPUs
+        capacity=1024
+        cap_file="$cpu_dir/cpu_capacity"
+        freq_file="$cpu_dir/cpufreq/base_frequency"
+        [ ! -f "$freq_file" ] && freq_file="$cpu_dir/cpufreq/cpuinfo_max_freq"
+
+        if [ -r "$cap_file" ]; then
+            read -r capacity < "$cap_file" 2>/dev/null || capacity=1024
+        elif [ -r "$freq_file" ]; then
+            read -r capacity < "$freq_file" 2>/dev/null || capacity=1024
+        fi
+
+        # Store as "capacity:cpu_num" for primary threads
+        if [ "$cpu_num" = "$first_sibling" ]; then
+            primary_pairs="$primary_pairs ${capacity}:${cpu_num}"
+        else
+            secondary_threads="$secondary_threads $cpu_num"
+        fi
+    done
+
+    if [ "$total_cores" -lt 2 ]; then
+        SAV_ALL_CORES_ACTIVE=1
+        return 0
+    fi
+
+    # Calculate target based on workload
+    local step="${CORE_SCALE_STEP:-3}"
+    local target_cores
+    if [ "$workload" -lt "$step" ]; then
+        target_cores=$((total_cores / 4))          # 25%
+    elif [ "$workload" -lt $((step * 2)) ]; then
+        target_cores=$((total_cores / 2))          # 50%
+    elif [ "$workload" -lt $((step * 3)) ]; then
+        target_cores=$((total_cores * 3 / 4))      # 75%
+    else
+        target_cores=$total_cores                  # 100%
+    fi
+
+    [ "$target_cores" -lt 1 ] && target_cores=1
+    [ "$target_cores" -gt "$total_cores" ] && target_cores=$total_cores
+
+    # Mark whether all cores are active in SAV
+    if [ "$target_cores" -ge "$total_cores" ]; then
+        SAV_ALL_CORES_ACTIVE=1
+    else
+        SAV_ALL_CORES_ACTIVE=0
+    fi
+
+    # Sort primary threads ascending by capacity/frequency (E-Cores first, P-Cores second)
+    local primary_threads
+    # shellcheck disable=SC2086
+    primary_threads=$(printf '%s\n' $primary_pairs | sort -n -t ':' -k1,1 | cut -d ':' -f2)
+
+    # Build CPU mask: E-Core primary threads first, then P-Core primary threads, then HT siblings
+    local cpu_mask=""
+    local count=0
+
+    for cpu in $primary_threads; do
+        if [ "$count" -lt "$target_cores" ]; then
+            if [ -z "$cpu_mask" ]; then
+                cpu_mask="$cpu"
+            else
+                cpu_mask="$cpu_mask,$cpu"
+            fi
+            count=$((count + 1))
+        fi
+    done
+
+    if [ "$count" -lt "$target_cores" ]; then
+        for cpu in $secondary_threads; do
+            if [ "$count" -lt "$target_cores" ]; then
+                cpu_mask="$cpu_mask,$cpu"
+                count=$((count + 1))
+            fi
+        done
+    fi
+
+    # Apply via Cgroups cpuset.cpus (write_cpuset_mask checks LAST_CPU_MASK internally)
+    write_cpuset_mask "$cpu_mask"
+}
+
+scale_cpu_cores() {
+    [ -x /usr/bin/systemctl ] || return 0
+    local workload="${1:-0}"
+    local profile="${2:-SAV}"
+    local cpu_online_dir="/sys/devices/system/cpu"
+    local total_cores=0
+
+    # Count total cores
+    for cpu_online in "$cpu_online_dir"/cpu[0-9]*/online; do
+        if [ -f "$cpu_online" ]; then
+            total_cores=$((total_cores + 1))
+        fi
+    done
+    
+    if [ "$total_cores" -lt 1 ]; then
+        return 0
+    fi
+    
+    if [ "$profile" = "BAL" ] || [ "$profile" = "PRF" ]; then
+        local cpu_mask="0-$total_cores"
+        write_cpuset_mask "$cpu_mask"
+    else
+        scale_cpu_cores_sav "$workload"
+    fi
+}
+
+# Set CPU weight for user.slice and system.slice via systemd
+write_cpu_weight() {
+    [ -x /usr/bin/systemctl ] || return 0
+    # Parameters: $1 = user_weight (0-1000), $2 = system_weight (0-1000)
+    local user_weight="${1:-100}"
+    local system_weight="${2:-100}"
+
+    enable_cgroup_controller  # Ensure cgroup controller is enabled before writing
+    
+    printf "%s" "$user_weight" > /sys/fs/cgroup/user.slice/cpu.weight 2>/dev/null
+    printf "%s" "$system_weight" > /sys/fs/cgroup/system.slice/cpu.weight 2>/dev/null
+}
+
+# Set IO weight for user.slice and system.slice via systemd
+write_io_weight() {
+    [ -x /usr/bin/systemctl ] || return 0
+    # Parameters: $1 = user_weight (0-1000), $2 = system_weight (0-1000)
+    local user_weight="${1:-100}"
+    local system_weight="${2:-100}"
+
+    enable_cgroup_controller  # Ensure cgroup controller is enabled before writing
+
+    printf "%s" "default $user_weight" > /sys/fs/cgroup/user.slice/io.weight 2>/dev/null
+    printf "%s" "default $system_weight" > /sys/fs/cgroup/system.slice/io.weight 2>/dev/null
+}
+
+# Display daemon statistics (uses IN-MEMORY CACHE)
+display_status() {   
+    local now
+    now=$(date +%s)
+
+    load_psd_state
+    
+    if [ -z "$psd_state_cache" ]; then
+        echo_debug "Error: Power Saver Daemon state file not found"
+        return 1
+    fi
+    
+    # Read from cache instead of disk
+    while IFS='=' read -r key value; do
+        # Ignore empty lines, comments, and the complex pattern data lines
+        case "$key" in
+            '' | \#* | HIT_PATTERN_[0-9]*) continue ;;
+        esac
+
+        # Strict whitelisting for the key (alphanumeric and underscores only)
+        case "$key" in
+            *[!a-zA-Z0-9_]*) continue ;;
+        esac
+
+        # Strict whitelisting for the value (alphanumeric, minus, dot, comma)
+        case "$value" in
+            *[!a-zA-Z0-9_.,-]*) continue ;;
+        esac
+
+        # Safe assignment
+        eval "$key='$value'"
+        
+    done <<EOF
+$psd_state_cache
+EOF
+
+    # Use saved evaluation stage from cache (or default to "early" if not set)
+    local STAGE="${EVALUATION_STAGE:-early}"
+
+    # Count patterns by profile type from cache
+    local pattern_sav=0
+    local pattern_bal=0
+    local pattern_prf=0
+    local pattern_total="${HIT_PATTERN_COUNT:-0}"
+    
+    # Read patterns from cache to count by profile
+    while IFS= read -r line; do
+        case "$line" in
+            *TARGET_PROFILE=*)
+                local pattern_profile
+                pattern_profile="${line#*TARGET_PROFILE=\'}"
+                pattern_profile="${pattern_profile%\'*}"
+                case "$pattern_profile" in
+                    SAV) pattern_sav=$((pattern_sav + 1)) ;;
+                    BAL) pattern_bal=$((pattern_bal + 1)) ;;
+                    PRF) pattern_prf=$((pattern_prf + 1)) ;;
+                esac
+                ;;
+        esac
+    done <<EOF
+$psd_state_cache
+EOF
+
+    # Calculate prediction accuracy percentage
+    prediction_pct=0
+    if [ "$PREDICTION_TOTAL" -gt 0 ]; then
+        prediction_pct=$((PREDICTION_HITS * 100 / PREDICTION_TOTAL))
+    fi
+    
+    # Calculate profile distribution percentages
+    bucket_total=$((${CUMULATIVE_BUCKET_0_5:-0} + ${CUMULATIVE_BUCKET_5_10:-0} + ${CUMULATIVE_BUCKET_10_15:-0} + ${CUMULATIVE_BUCKET_15_20:-0} + ${CUMULATIVE_BUCKET_20plus:-0}))
+    
+    # Calculate profile distribution from cumulative time spent in each profile
+    local time_sav_sec="${TIME_SECONDS_IN_SAV:-0}"
+    local time_bal_sec="${TIME_SECONDS_IN_BAL:-0}"
+    local time_prf_sec="${TIME_SECONDS_IN_PRF:-0}"
+    local profile_total_sec=$((time_sav_sec + time_bal_sec + time_prf_sec))
+
+    local sav_pct=0
+    local bal_pct=0
+    local prf_pct=0
+
+    if [ "$profile_total_sec" -gt 0 ]; then
+        sav_pct=$(((time_sav_sec * 100) / profile_total_sec))
+        bal_pct=$(((time_bal_sec * 100) / profile_total_sec))
+        # Assign rounding remainder to PRF so SAV + BAL + PRF is exactly 100%
+        prf_pct=$((100 - sav_pct - bal_pct))
+    fi
+    
+    # Convert learning interval from seconds to minutes
+    learning_minutes=$((optimal_update_interval / 60))
+ 
+    # Calculate cumulative energy consumption since daemon startup
+    # Load with full 6-decimal precision internally, round to 2 decimals for display
+    local energy_used_wh_sav="${CUMULATIVE_ENERGY_SAV_WH:-0.000000}"
+    local energy_used_wh_bal="${CUMULATIVE_ENERGY_BAL_WH:-0.000000}"
+    local energy_used_wh_prf="${CUMULATIVE_ENERGY_PRF_WH:-0.000000}"
+    local total_energy_used_wh="0.00 Wh"
+    local total_sum="0.000000"
+    
+    if [ -n "$LAST_SNAPSHOT_TIMESTAMP" ] && [ "$LAST_SNAPSHOT_TIMESTAMP" -gt 0 ]; then
+        # Calculate total cumulative energy (sum of all profiles) with scale=6 precision
+        local total_sum
+        total_sum=$(printf 'scale=6; %s + %s + %s\n' "$energy_used_wh_sav" "$energy_used_wh_bal" "$energy_used_wh_prf" | bc -l 2>/dev/null || echo "0.000000")
+        total_energy_used_wh=$(format_energy_value "$total_sum")
+        
+        # Format individual values with appropriate units (Wh or mWh)
+        energy_used_wh_sav=$(format_energy_value "$energy_used_wh_sav")
+        energy_used_wh_bal=$(format_energy_value "$energy_used_wh_bal")
+        energy_used_wh_prf=$(format_energy_value "$energy_used_wh_prf")
+        
+        local snapshot_minutes
+        snapshot_minutes=$(((now - LAST_SNAPSHOT_TIMESTAMP) / 60))
+    else
+        # No energy data yet, show as 0.00 Wh
+        energy_used_wh_sav=$(format_energy_value "$energy_used_wh_sav")
+        energy_used_wh_bal=$(format_energy_value "$energy_used_wh_bal")
+        energy_used_wh_prf=$(format_energy_value "$energy_used_wh_prf")
+    fi
+
+    # Calculate total daemon running time
+    local time_sav_sec="${TIME_SECONDS_IN_SAV:-0}"
+    local time_bal_sec="${TIME_SECONDS_IN_BAL:-0}"
+    local time_prf_sec="${TIME_SECONDS_IN_PRF:-0}"
+    local total_runtime_sec
+    total_runtime_sec=$((time_sav_sec + time_bal_sec + time_prf_sec))
+    local formatted_runtime
+    formatted_runtime=$(format_duration "$total_runtime_sec")
+
+    # Calculate average energy consumption per hour (Wh/h) with scale=6 precision, handle zero runtime 
+    local energy_per_hour_raw
+    energy_per_hour_raw=$(printf 'scale=6; if (%s > 0) %s / (%s / 3600) else 0\n' "$total_runtime_sec" "$total_sum" "$total_runtime_sec" | bc -l 2>/dev/null || echo "0.000000")
+    local energy_per_hour
+    energy_per_hour="$(format_energy_value "$energy_per_hour_raw")/h"
+
+    # Calculate estimated battery runtime at current consumption rate
+    local formatted_battery_time=""
+    if [ -n "$energy_per_hour_raw" ] && [ "$(printf '%s\n' "$energy_per_hour_raw > 0" | bc -l 2>/dev/null)" = "1" ]; then
+        local charge_full_mah voltage_mv
+        charge_full_mah=$(get_battery_charge_full_mah)
+        voltage_mv=$(get_battery_voltage_mv)
+        
+        if [ "$charge_full_mah" -gt 0 ] && [ "$voltage_mv" -gt 0 ]; then
+            # Convert mAh to Wh: (mAh * mV) / 1000000
+            # Then calculate hours: capacity_Wh / consumption_Wh_per_hour
+            local battery_runtime_hours
+            battery_runtime_hours=$(printf 'scale=2; (%s * %s / 1000000.0) / %s\n' "$charge_full_mah" "$voltage_mv" "$energy_per_hour_raw" | bc -l 2>/dev/null || echo "0")
+            local battery_runtime_sec
+            battery_runtime_sec=$(printf 'scale=0; %s * 3600 / 1\n' "$battery_runtime_hours" | bc -l 2>/dev/null || echo "0")
+            formatted_battery_time=$(format_duration "$battery_runtime_sec")
+        fi
+    fi
+
+    # Read current full charge capacity in Wh (mAh * mV / 1,000,000) for battery care display
+    local full_now="N/A"
+    local full_mah full_mv full_wh
+    full_mah=$(get_battery_charge_full_mah)
+    full_mv=$(get_battery_voltage_mv)
+    if [ "$full_mah" -gt 0 ] && [ "$full_mv" -gt 0 ]; then
+        full_wh=$(printf 'scale=6; %s * %s / 1000000\n' "$full_mah" "$full_mv" | bc -l 2>/dev/null || echo "0")
+        full_now=$(format_energy_value "$full_wh")
+    fi
+
+    # Show currently active profile from daemon state.
+    local active_profile
+    active_profile="${LAST_STATE:-${last_state:-unknown}}"
+
+    # Read currently active controls for status output.
+    read_sysfs
+
+    prof_scaling_governor=$(summarize_multiline_values "$scaling_governor")
+    prof_scaling_min_freq=$(summarize_multiline_values "$scaling_min_freq")
+    prof_scaling_max_freq=$(summarize_multiline_values "$scaling_max_freq")
+    prof_energy_policy=$(summarize_multiline_values "$energy_policy")
+    prof_energy_perf_bias=$(summarize_multiline_values "$energy_perf_bias")
+    prof_cpu_min_perf=$(summarize_multiline_values "$cpu_min_perf")
+    prof_cpu_max_perf=$(summarize_multiline_values "$cpu_max_perf")
+    prof_cpu_boost=$(summarize_multiline_values "$cpu_boost")
+    prof_cpu_no_turbo=$(summarize_multiline_values "$cpu_no_turbo")
+    prof_cpu_hwp_dyn_boost=$(summarize_multiline_values "$cpu_hwp_dyn_boost")
+    prof_platform_profile=$(summarize_multiline_values "$platform_profile")
+    prof_pcie_aspm=$(summarize_multiline_values "$pcie_aspm")
+    prof_mem_sleep=$(summarize_multiline_values "$mem_sleep")
+    prof_nmi_watchdog=$(summarize_multiline_values "$nmi_watchdog")
+    prof_laptop_mode=$(summarize_multiline_values "$laptop_mode")
+    prof_dirty_centisecs=$(summarize_multiline_values "$dirty_writeback_centisecs")
+    prof_sata_linkpwr=$(summarize_multiline_values "$sata_linkpwr")
+    prof_disk_scheduler=$(summarize_active_choice_values "$disk_scheduler")
+    prof_amd_dpm_perf_level=$(summarize_multiline_values "$amd_dpm_perf_level")
+    prof_amd_abm_level=$(summarize_multiline_values "$amd_abm_level")
+    prof_intel_gpu_power_profile=$(summarize_multiline_values "$intel_gpu_power_profile")
+    
+
+    if [ -n "$intel_pstate_status" ]; then
+        cpu_driver_opmode_current=$(summarize_multiline_values "$intel_pstate_status")
+        cpu_driver_opmode_source="$cpu_driver"
+    elif [ -n "$amd_pstate_status" ]; then
+        cpu_driver_opmode_current=$(summarize_multiline_values "$amd_pstate_status")
+        cpu_driver_opmode_source="$cpu_driver"
+    else
+        cpu_driver_opmode_current="-"
+        cpu_driver_opmode_source="-"
+    fi
+
+    local battery_degradation_display
+    battery_degradation_display=$(get_battery_degradation_pct)
+    
+    printf "\n"
+    printf "=== Power Saver Daemon Status ===\n"
+    printf "\nDaemon Runtime:\n"
+    printf "  %s\n" "$formatted_runtime"
+    printf "\nIntelligence:\n"
+    printf "  Confidence Level: %d/100 (%d min learning cycle)\n" "$trend_confidence" "$learning_minutes"
+    printf "\nPredictions:\n"
+    printf "  Accuracy: %d/%d (%d%%)\n" "$PREDICTION_HITS" "$PREDICTION_TOTAL" "$prediction_pct"
+    printf "\nLearned Patterns:\n"
+    printf "  Total: %d (SAV: %d, BAL: %d, PRF: %d)\n" "$pattern_total" "$pattern_sav" "$pattern_bal" "$pattern_prf"
+    printf "\nProactive Switches:\n"
+    printf "  Executed: %d\n" "$PROACTIVE_SWITCHES"
+    printf "\nProfile Distribution:\n"
+    printf "  SAV: %d%% | BAL: %d%% | PRF: %d%%\n" "$sav_pct" "$bal_pct" "$prf_pct"
+    printf "\nCurrent Profile:\n"
+    printf "  %s\n" "$active_profile"
+    printf "\nProfile Parameters:\n"
+    printf "  CPU driver opmode: %s (%s)\n" "$cpu_driver_opmode_current" "$cpu_driver_opmode_source"
+    printf "  CPU governor: %s | Min/Max freq: %s/%s\n" "$prof_scaling_governor" "$prof_scaling_min_freq" "$prof_scaling_max_freq"
+    
+    case "$cpu_driver_opmode_source" in
+        intel_pstate)
+            if [ "$prof_energy_policy" != "-" ]; then
+                printf "  EPP: %s | CPU min/max perf: %s/%s\n" "$prof_energy_policy" "$prof_cpu_min_perf" "$prof_cpu_max_perf"
+            else
+                printf "  EPB: %s | CPU min/max perf: %s/%s\n" "$prof_energy_perf_bias" "$prof_cpu_min_perf" "$prof_cpu_max_perf"
+            fi
+            printf "  NoTurbo: %s | HWP dyn boost: %s\n" "$prof_cpu_no_turbo" "$prof_cpu_hwp_dyn_boost"
+            ;;
+        amd-pstate*|amd_pstate*)
+            printf "  EPP: %s | Boost: %s\n" "$prof_energy_policy" "$prof_cpu_boost"
+            ;;
+        *)
+            # Fallback for acpi-cpufreq or passive drivers
+            [ "$prof_energy_policy" != "-" ] && printf "  EPP: %s\n" "$prof_energy_policy"
+            [ "$prof_energy_perf_bias" != "-" ] && printf "  EPB: %s\n" "$prof_energy_perf_bias"
+            [ "$prof_cpu_boost" != "-" ] && printf "  Boost: %s\n" "$prof_cpu_boost"
+            ;;
+    esac    
+    
+    printf "  Platform profile: %s | PCIe ASPM: %s | Mem sleep: %s\n" "$prof_platform_profile" "$prof_pcie_aspm" "$prof_mem_sleep"
+    
+    if [ "$prof_laptop_mode" != "-" ]; then
+        printf "  NMI watchdog: %s | Laptop mode: %s | Dirty cs: %s\n" "$prof_nmi_watchdog" "$prof_laptop_mode" "$prof_dirty_centisecs"
+    else
+        printf "  NMI watchdog: %s | Dirty cs: %s\n" "$prof_nmi_watchdog" "$prof_dirty_centisecs"
+    fi
+
+    if [ "$prof_sata_linkpwr" != "-" ]; then
+        printf "  SATA LPM: %s | Disk scheduler: %s\n" "$prof_sata_linkpwr" "$prof_disk_scheduler"
+    else
+        printf "  Disk scheduler: %s\n" "$prof_disk_scheduler"
+    fi
+
+    if [ -f /proc/cpuinfo ] && grep -qi "AuthenticAMD" /proc/cpuinfo; then
+        printf "  AMD DPM: %s | AMD ABM: %s\n" "$prof_amd_dpm_perf_level" "$prof_amd_abm_level"
+    elif [ -f /proc/cpuinfo ] && grep -qi "GenuineIntel" /proc/cpuinfo; then
+        printf "  Intel GPU power profile: %s\n" "$prof_intel_gpu_power_profile"
+    fi
+    
+    printf "\nEnergy Consumption:\n"
+    printf "  SAV: %s | BAL: %s | PRF: %s | Total: %s | Average: %s\n" "$energy_used_wh_sav" "$energy_used_wh_bal" "$energy_used_wh_prf" "$total_energy_used_wh" "$energy_per_hour"
+    
+    local smart_limit_display="${SMART_CHARGE_LIMIT:-80}%"
+    [ "${CHARGE_FULL_PENDING:-0}" = "1" ] && smart_limit_display="100% (one-time full charge)"
+
+    printf "\nBattery Care (Smart Charging):\n"
+    printf "  Battery degradation: %s | Capacity: %s | Target charge limit: %s\n" "$battery_degradation_display" "$full_now" "$smart_limit_display"
+    printf "  Usage profile: %s deep cycles (<30%%) | %s shallow cycles (>70%%)\n" "${DEEP_DISCHARGE_COUNT:-0}" "${SHALLOW_CYCLE_COUNT:-0}"
+    printf "\nEstimated fullcharge Battery Life:\n"
+    printf "  %s\n" "${formatted_battery_time:-N/A}"
+    printf "\n"
+}
+
+# Save current daemon state to persist across restarts (with IN-MEMORY CACHING)
+save_psd_state() {
+    local state_dir="$VARDIR"
+    local state_file="$state_dir/psd-state.conf"
+    local temp_file="${state_file}.tmp$$"
+    local acquired_tmp_lock=0
+
+    # Acquire temporary lock when no long-lived daemon lock is present.
+    if [ "${PSD_LOCK_HELD:-0}" -ne 1 ]; then
+        if ! lock_psd "state"; then
+            echo_debug "lock" "save_psd_state skipped (state lock busy)"
+            return 0
+        fi
+        acquired_tmp_lock=1
+    fi
+    
+    # Create directory if missing (should exist from Makefile install)
+    mkdir -p "$state_dir" 2>/dev/null || {
+        echo_debug "power-saver" "ERROR: Cannot write to $state_dir (permission denied?)"
+        [ "$acquired_tmp_lock" -eq 1 ] && unlock_psd "state"
+        return 1
+    }
+    
+    # Energy tracking: accumulate time in current profile FIRST (before energy calculation)
+    if [ -n "$profile_start_time" ] && [ "$profile_start_time" -gt 0 ]; then
+        local time_in_profile=$(($(date +%s) - profile_start_time))
+        case "$last_state" in
+            SAV) time_seconds_in_sav=$((${time_seconds_in_sav:-0} + time_in_profile)) ;;
+            BAL) time_seconds_in_bal=$((${time_seconds_in_bal:-0} + time_in_profile)) ;;
+            PRF) time_seconds_in_prf=$((${time_seconds_in_prf:-0} + time_in_profile)) ;;
+        esac
+        profile_start_time=$(date +%s)  # Reset timer for next interval
+    fi
+    
+    # Update uppercase variables so update_cumulative_energy() reads current values
+    TIME_SECONDS_IN_SAV=${time_seconds_in_sav:-0}
+    TIME_SECONDS_IN_BAL=${time_seconds_in_bal:-0}
+    TIME_SECONDS_IN_PRF=${time_seconds_in_prf:-0}
+    
+    # Update cumulative energy values AFTER time accumulation
+    update_cumulative_energy
+    
+    # Build history scores string
+    local history_scores=""
+    for entry in $longterm_buf; do
+        local score="${entry#*:}"
+        if [ -z "$history_scores" ]; then
+            history_scores="$score"
+        else
+            history_scores="${history_scores},${score}"
+        fi
+    done
+
+    # Use already-accumulated bucket counters from run_loop()
+    local bucket_0_5="${CUMULATIVE_BUCKET_0_5:-0}"
+    local bucket_5_10="${CUMULATIVE_BUCKET_5_10:-0}"
+    local bucket_10_15="${CUMULATIVE_BUCKET_10_15:-0}"
+    local bucket_15_20="${CUMULATIVE_BUCKET_15_20:-0}"
+    local bucket_20plus="${CUMULATIVE_BUCKET_20plus:-0}"
+    
+    # Capture current variable values JUST BEFORE writing to file
+    local saved_trend_confidence="$trend_confidence"
+    local saved_prediction_hits="$prediction_hits"
+    local saved_prediction_total="$prediction_total"
+    local saved_proactive_switch_count="$proactive_switch_count"
+    local saved_optimal_update_interval="$optimal_update_interval"
+   
+    # Write to temp file first (atomic write)
+    cat > "$temp_file" <<EOF
+# Power Saver Daemon Permanent Patterns
+# Generated: $(date)
+LONGTERM_AVG=$longterm_avg
+ADAPT_THR_LOW=${adapt_thr_low:-0}
+ADAPT_THR_HIGH=${adapt_thr_high:-0}
+OPTIMAL_LOW=$optimal_low
+OPTIMAL_OFFSET=${optimal_offset:-$SAV_DYNAMIC_THRESHOLD_OFFSET}
+LAST_STATE=$last_state
+LAST_PROFILE_SCORE=$last_profile_score
+HISTORY_COUNT=$(printf '%s\n' "$longterm_buf" | wc -w)
+PREDICTION_TIME=${prediction_time:-0}
+PREDICTION_OFFSET=${prediction_offset:-0}
+PREDICTION_AVG=${prediction_avg:-0}
+PREDICTION_HITS=${saved_prediction_hits:-0}
+PREDICTION_TOTAL=${saved_prediction_total:-0}
+PREDICTION_BIAS_X100=${prediction_bias_x100:-0}
+PREDICTION_MODEL_SAMPLES=${prediction_model_samples:-0}
+PREDICTION_MODEL_ERROR_X100=${prediction_model_error_x100:-0}
+PREDICTION_BASELINE_ERROR_X100=${prediction_baseline_error_x100:-0}
+TREND_CONFIDENCE=$saved_trend_confidence
+LEARNING_INTERVAL=$saved_optimal_update_interval
+EVALUATION_STAGE=${STAGE:-early}
+PROACTIVE_SWITCHES=$saved_proactive_switch_count
+CUMULATIVE_BUCKET_0_5=$bucket_0_5
+CUMULATIVE_BUCKET_5_10=$bucket_5_10
+CUMULATIVE_BUCKET_10_15=$bucket_10_15
+CUMULATIVE_BUCKET_15_20=$bucket_15_20
+CUMULATIVE_BUCKET_20plus=$bucket_20plus
+LAST_SNAPSHOT_TIMESTAMP=${last_snapshot_timestamp:-0}
+LAST_SNAPSHOT_CHARGE_MAH=${last_snapshot_charge_mah:-0}
+LAST_SNAPSHOT_VOLTAGE_MV=${last_snapshot_voltage_mv:-0}
+CHARGE_CYCLE_COUNT=${CHARGE_CYCLE_COUNT:-0}
+CHARGE_FULL_INTERVAL=${CHARGE_FULL_INTERVAL:-${PSD_CHARGE_FULL_INTERVAL:-30}}
+CHARGE_FULL_PENDING=${CHARGE_FULL_PENDING:-0}
+DEEP_DISCHARGE_COUNT=${DEEP_DISCHARGE_COUNT:-0}
+SHALLOW_CYCLE_COUNT=${SHALLOW_CYCLE_COUNT:-0}
+LAST_MIN_CAPACITY=${LAST_MIN_CAPACITY:-100}
+SMART_CHARGE_LIMIT=${SMART_CHARGE_LIMIT:-80}
+CUMULATIVE_ENERGY_SAV_WH=${cumulative_energy_sav_wh:-0.000000}
+CUMULATIVE_ENERGY_BAL_WH=${cumulative_energy_bal_wh:-0.000000}
+CUMULATIVE_ENERGY_PRF_WH=${cumulative_energy_prf_wh:-0.000000}
+TIME_SECONDS_IN_SAV=${time_seconds_in_sav:-0}
+TIME_SECONDS_IN_BAL=${time_seconds_in_bal:-0}
+TIME_SECONDS_IN_PRF=${time_seconds_in_prf:-0}
+HIT_PATTERN_COUNT=$permanent_pattern_count
+EOF
+    
+# Write all permanent patterns with UPDATED HITS values from bash variables
+    i=1
+    while [ "$i" -le "${permanent_pattern_count:-0}" ]; do
+        eval "scores=\$hit_pattern_${i}_scores"
+        eval "hits=\$hit_pattern_${i}_hits"
+        eval "profile=\$hit_pattern_${i}_target_profile"
+        [ -n "$scores" ] && printf "HIT_PATTERN_%s_SCORES='%s' HITS=%s TARGET_PROFILE='%s'\n" "$i" "$scores" "$hits" "$profile" >> "$temp_file"
+        i=$((i + 1))
+    done
+    
+    # UPDATE CACHE WITH NEW CONTENT
+    psd_state_cache=$(cat "$temp_file" 2>/dev/null)
+    
+    # Atomically replace old file (mv is atomic on same filesystem)
+    if [ -f "$temp_file" ]; then
+        mv -f "$temp_file" "$state_file" 2>/dev/null || rm -f "$temp_file" 2>/dev/null
+    fi
+    
+    # Make state file readable by non-root users
+    chmod 0644 "$state_file" 2>/dev/null || true
+
+    [ "$acquired_tmp_lock" -eq 1 ] && unlock_psd "state"
+}
+
+load_psd_state() {
+    # Load previously saved daemon state from persistent storage (with IN-MEMORY CACHING)
+    local state_file="$VARDIR/psd-state.conf"
+    
+    # Only load from disk if not already cached
+    if [ "$psd_state_loaded" -eq 1 ]; then
+        return 0
+    fi
+    
+    if [ ! -f "$state_file" ]; then
+        psd_state_loaded=1
+        return 0
+    fi
+    
+    # READ ENTIRE FILE INTO CACHE (once, on first load)
+    psd_state_cache=$(cat "$state_file" 2>/dev/null)
+    psd_state_loaded=1
+    
+    # Parse cache: Extract standard variables (non-HIT_PATTERN lines)
+    while IFS='=' read -r key value; do
+        # Ignore empty lines, comments, and complex pattern data lines
+        # BUT allow HIT_PATTERN_COUNT to be loaded normally
+        case "$key" in
+            '' | \#* | HIT_PATTERN_[0-9]*) continue ;;
+        esac
+
+        # Strict whitelisting for the key (alphanumeric and underscores only)
+        case "$key" in
+            *[!a-zA-Z0-9_]*) continue ;;
+        esac
+
+        # Strict whitelisting for the value (alphanumeric, minus, dot, comma)
+        case "$value" in
+            *[!a-zA-Z0-9_.,-]*) continue ;;
+        esac
+
+        # Safe assignment
+        eval "$key='$value'"
+        
+    done <<EOF
+$psd_state_cache
+EOF
+    
+    # Always restore learned system parameters
+    longterm_avg=$LONGTERM_AVG
+    adapt_thr_low=$ADAPT_THR_LOW
+    adapt_thr_high=$ADAPT_THR_HIGH
+    optimal_low=$OPTIMAL_LOW
+    optimal_offset=${OPTIMAL_OFFSET:-$SAV_DYNAMIC_THRESHOLD_OFFSET}
+    last_profile_score=$LAST_PROFILE_SCORE
+    
+    # Restore cumulative profile distribution buckets (persistent across restarts)
+    CUMULATIVE_BUCKET_0_5=${CUMULATIVE_BUCKET_0_5:-0}
+    CUMULATIVE_BUCKET_5_10=${CUMULATIVE_BUCKET_5_10:-0}
+    CUMULATIVE_BUCKET_10_15=${CUMULATIVE_BUCKET_10_15:-0}
+    CUMULATIVE_BUCKET_15_20=${CUMULATIVE_BUCKET_15_20:-0}
+    CUMULATIVE_BUCKET_20plus=${CUMULATIVE_BUCKET_20plus:-0}
+    
+    export CUMULATIVE_BUCKET_0_5 CUMULATIVE_BUCKET_5_10 CUMULATIVE_BUCKET_10_15 
+    export CUMULATIVE_BUCKET_15_20 CUMULATIVE_BUCKET_20plus
+    
+    # Restore energy consumption tracking (cumulative, 6-decimal precision)
+    last_snapshot_timestamp=${LAST_SNAPSHOT_TIMESTAMP:-0}
+    last_snapshot_charge_mah=${LAST_SNAPSHOT_CHARGE_MAH:-0}
+    last_snapshot_voltage_mv=${LAST_SNAPSHOT_VOLTAGE_MV:-0}
+    cumulative_energy_sav_wh=${CUMULATIVE_ENERGY_SAV_WH:-0.000000}
+    cumulative_energy_bal_wh=${CUMULATIVE_ENERGY_BAL_WH:-0.000000}
+    cumulative_energy_prf_wh=${CUMULATIVE_ENERGY_PRF_WH:-0.000000}
+    time_seconds_in_sav=${TIME_SECONDS_IN_SAV:-0}
+    time_seconds_in_bal=${TIME_SECONDS_IN_BAL:-0}
+    time_seconds_in_prf=${TIME_SECONDS_IN_PRF:-0}
+
+    # Restore battery care tracking variables
+    DEEP_DISCHARGE_COUNT=${DEEP_DISCHARGE_COUNT:-0}
+    SHALLOW_CYCLE_COUNT=${SHALLOW_CYCLE_COUNT:-0}
+    LAST_MIN_CAPACITY=${LAST_MIN_CAPACITY:-100}
+    SMART_CHARGE_LIMIT=${SMART_CHARGE_LIMIT:-80}
+    
+    export last_snapshot_timestamp last_snapshot_charge_mah last_snapshot_voltage_mv
+    export cumulative_energy_sav_wh cumulative_energy_bal_wh cumulative_energy_prf_wh
+    export time_seconds_in_sav time_seconds_in_bal time_seconds_in_prf
+    
+    # Load prediction state variables for the self-correcting engine
+    prediction_offset=${PREDICTION_OFFSET:-0}
+    prediction_time=${PREDICTION_TIME:-0}
+    prediction_avg=${PREDICTION_AVG:-0}
+    trend_confidence=${TREND_CONFIDENCE:-50}
+    prediction_hits=${PREDICTION_HITS:-0}
+    prediction_total=${PREDICTION_TOTAL:-0}
+    prediction_bias_x100=${PREDICTION_BIAS_X100:-0}
+    prediction_model_samples=${PREDICTION_MODEL_SAMPLES:-0}
+    prediction_model_error_x100=${PREDICTION_MODEL_ERROR_X100:-0}
+    prediction_baseline_error_x100=${PREDICTION_BASELINE_ERROR_X100:-0}
+    proactive_switch_count=${PROACTIVE_SWITCHES:-0}
+    
+    # Export variables to make them safely available in the parent shell environment
+    export longterm_avg adapt_thr_low adapt_thr_high optimal_low optimal_offset
+    export last_state last_profile_score prediction_offset prediction_time prediction_avg
+    export trend_confidence prediction_hits prediction_total proactive_switch_count
+    
+    # Restore the adaptive learning interval length from the previous daemon session
+    if [ -n "$LEARNING_INTERVAL" ] && [ "$LEARNING_INTERVAL" -gt 0 ]; then
+        optimal_update_interval=$LEARNING_INTERVAL
+    fi
+    
+    # Parse HIT_PATTERN lines (compact format: SCORES + HITS + TARGET_PROFILE on one line)
+    permanent_pattern_count=${HIT_PATTERN_COUNT:-0}
+    if [ "$permanent_pattern_count" -gt 0 ]; then
+        while IFS= read -r line; do
+            # Expected pattern structure: HIT_PATTERN_X_SCORES='scores' HITS=N TARGET_PROFILE='profile'
+            if printf '%s\n' "$line" | grep -q "^HIT_PATTERN_.*_SCORES="; then
+                pattern_num=$(printf '%s\n' "$line" | sed -n "s/^HIT_PATTERN_\([0-9]*\)_SCORES.*/\1/;p")
+                scores=$(printf '%s\n' "$line" | sed -n "s/^HIT_PATTERN_[0-9]*_SCORES='\([^']*\)'.*/\1/;p")
+                hits=$(printf '%s\n' "$line" | sed -n "s/.*HITS=\([0-9]*\).*/\1/;p")
+                profile=$(printf '%s\n' "$line" | sed -n "s/.*TARGET_PROFILE='\([^']*\)'.*/\1/;p")
+                
+                # Dynamic fallbacks for data consistency
+                [ -z "$hits" ] && hits=0
+                [ -z "$pattern_num" ] && continue
+
+                # Strict validation of persisted pattern data before eval.
+                is_valid_pattern_index "$pattern_num" || continue
+                is_valid_score_sequence "$scores" || continue
+                is_valid_profile_name "$profile" || continue
+                case "$hits" in
+                    ''|*[!0-9]*) hits=0 ;;
+                esac
+                
+                # Assign values dynamically to global runtime workspace variables
+                eval "hit_pattern_${pattern_num}_scores='$scores'"
+                eval "hit_pattern_${pattern_num}_hits=$hits"
+                eval "hit_pattern_${pattern_num}_target_profile='$profile'"
+            fi
+        done < "$state_file"
+    fi
+    
+    # Restore candidate processing structures into memory
+    load_candidates
+}
+
+load_candidates() {
+    # Load candidate sequences from candidates.conf (with IN-MEMORY CACHING)
+    local state_tmp_file="$VARDIR/candidates.conf"
+    local force_reload="${1:-0}"
+
+    if [ "$candidates_cache_loaded" -eq 1 ] && [ "$force_reload" -ne 1 ]; then
+        [ -n "${candidates_list:-}" ] || candidates_list="$candidates_cache"
+        return 0
+    fi
+
+    candidates_cache=""
+    candidates_list=""
+
+    if [ ! -f "$state_tmp_file" ]; then
+        candidates_cache_loaded=1
+        return 0
+    fi
+
+    candidates_cache=$(cat "$state_tmp_file" 2>/dev/null)
+    candidates_cache_loaded=1
+    candidates_list="$candidates_cache"
+}
+
+# Remove candidates that match existing permanent patterns with ≥70% similarity
+cleanup_redundant_candidates() {    
+    if [ "$permanent_pattern_count" -eq 0 ]; then
+        # No permanent patterns yet, nothing to clean
+        return 0
+    fi
+    
+    if [ -z "$candidates_cache" ]; then
+        return 0
+    fi
+    
+    local new_cache=""
+    local removed=0
+    local kept=0
+    local acquired_tmp_lock=0
+    local state_tmp_file="$VARDIR/candidates.conf"
+    local temp_file="${state_tmp_file}.tmp$$"
+
+    # Acquire temporary lock when no long-lived daemon lock is present.
+    if [ "${PSD_LOCK_HELD:-0}" -ne 1 ]; then
+        if ! lock_psd "candidates"; then
+            echo_debug "lock" "cleanup_redundant_candidates skipped (candidates lock busy)"
+            return 0
+        fi
+        acquired_tmp_lock=1
+    fi
+    
+    # Process each candidate line from cache
+    while IFS= read -r candidate_line; do
+        [ -z "$candidate_line" ] && continue
+        
+        # Parse candidate: SEQUENCE:PROFILE
+        candidate_sequence="${candidate_line%:*}"
+        candidate_profile="${candidate_line#*:}"
+        
+        local is_redundant=0
+        
+        # Compare against all permanent patterns
+        for i in $(seq 1 "$permanent_pattern_count"); do
+            eval "pattern_scores=\$hit_pattern_${i}_scores"
+            eval "pattern_profile=\$hit_pattern_${i}_target_profile"
+            
+            # Only compare same profile
+            if [ "$pattern_profile" = "$candidate_profile" ]; then
+                similarity=$(calculate_candidate_similarity "$candidate_sequence" "$pattern_scores")
+                
+                if [ "$similarity" -ge 70 ]; then
+                    is_redundant=1
+                    break
+                fi
+            fi
+        done
+        
+        if [ "$is_redundant" -eq 0 ]; then
+            # Keep this candidate in cache
+            if [ -z "$new_cache" ]; then
+                new_cache="$candidate_line"
+            else
+                new_cache="${new_cache}
+${candidate_line}"
+            fi
+            kept=$((kept + 1))
+        else
+            removed=$((removed + 1))
+        fi
+    done <<EOF
+$candidates_cache
+EOF
+    
+    # Update cache and write to disk
+    candidates_cache="$new_cache"
+    candidates_list="$new_cache"
+    if printf "%s" "$new_cache" > "$temp_file" 2>/dev/null; then
+        mv -f "$temp_file" "$state_tmp_file" 2>/dev/null || rm -f "$temp_file" 2>/dev/null
+    else
+        rm -f "$temp_file" 2>/dev/null || true
+    fi
+    
+    if [ "$removed" -gt 0 ]; then
+        echo_debug "power-saver" "CLEANUP COMPLETE: Removed $removed redundant candidates, kept $kept"
+    fi
+
+    [ "$acquired_tmp_lock" -eq 1 ] && unlock_psd "candidates"
+}
+
+# Save candidate sequences to candidates.conf (with IN-MEMORY CACHING)
+save_candidates() {
+    local state_tmp_file="$VARDIR/candidates.conf"
+    local temp_file="${state_tmp_file}.tmp$$"
+    local sequence_to_save="$1"
+    local acquired_tmp_lock=0
+    local sequence_part profile_part
+    
+    if [ -z "$sequence_to_save" ]; then
+        return 0
+    fi
+
+    sequence_part="${sequence_to_save%:*}"
+    profile_part="${sequence_to_save#*:}"
+    is_valid_score_sequence "$sequence_part" || return 0
+    is_valid_profile_name "$profile_part" || return 0
+
+    # Acquire temporary lock when no long-lived daemon lock is present.
+    if [ "${PSD_LOCK_HELD:-0}" -ne 1 ]; then
+        if ! lock_psd "candidates"; then
+            echo_debug "lock" "save_candidates skipped (candidates lock busy)"
+            return 0
+        fi
+        acquired_tmp_lock=1
+    fi
+    
+    # Update in-memory cache first (ensures consistency across function calls without needing to read from disk)
+    if [ -z "$candidates_cache" ]; then
+        candidates_cache="$sequence_to_save"
+    else
+        candidates_cache="${candidates_cache}
+${sequence_to_save}"
+    fi
+    
+    # Update global candidates_list for consistency
+    candidates_list="$candidates_cache"
+    
+    # Immediately write updated cache to disk (ensures persistence across restarts)
+    if printf "%s" "$candidates_cache" > "$temp_file" 2>/dev/null; then
+        mv -f "$temp_file" "$state_tmp_file" 2>/dev/null || rm -f "$temp_file" 2>/dev/null
+    else
+        rm -f "$temp_file" 2>/dev/null || true
+    fi
+
+    [ "$acquired_tmp_lock" -eq 1 ] && unlock_psd "candidates"
+}
+
+# Track profile changes and store the LAG SEQUENCES that PRECEDE them
+check_and_manage_candidates() {    
+    local current_profile="$1"      # The profile we just switched to (SAV/BAL/PRF)
+    local switch_sequence="$2"      # The lag sequence that triggered this switch
+
+    is_valid_profile_name "$current_profile" || return
+    
+    if [ -z "$switch_sequence" ]; then
+        # No sequence provided (e.g., startup), skip
+        return
+    fi
+    
+    # Keep only last 10 samples (critical switch moment, not entire history)
+    local trimmed_sequence
+    trimmed_sequence=$(printf '%s\n' "$switch_sequence" | tr ',' '\n' | tail -n 10 | paste -sd ',' -)
+    switch_sequence="$trimmed_sequence"
+    
+    # Count actual scores available
+    local score_count
+    score_count=$(printf '%s\n' "$switch_sequence" | tr ',' '\n' | wc -l)
+    
+    # For very short sequences (< 4 scores), skip - too noisy
+    if [ "$score_count" -lt 4 ]; then
+        return
+    fi
+    
+    # For sequences < 10 scores, pad with zeros to reach 10 samples
+    if [ "$score_count" -lt 10 ]; then
+        local padding_count=$((10 - score_count))
+        for j in $(seq 1 "$padding_count"); do
+            switch_sequence="$switch_sequence,0"
+        done
+    fi
+    
+    # Check if this switch pattern matches any known permanent patterns
+    local pattern_matched=0
+    
+    if [ "$permanent_pattern_count" -gt 0 ]; then
+        for i in $(seq 1 "$permanent_pattern_count"); do
+            eval "pattern_scores=\$hit_pattern_${i}_scores"
+            eval "pattern_profile=\$hit_pattern_${i}_target_profile"
+            
+            # Only match patterns for the same target profile
+            if [ "$pattern_profile" != "$current_profile" ]; then
+                continue
+            fi
+            
+            local similarity
+            similarity=$(calculate_candidate_similarity "$switch_sequence" "$pattern_scores")
+            
+            if [ "$similarity" -ge 90 ]; then
+                # Increment hit count for recognized switch pattern
+                eval "hit_pattern_${i}_hits=\$((hit_pattern_${i}_hits + 1))"
+                pattern_matched=1
+                break
+            fi
+        done
+    fi
+    
+    # If no permanent pattern matched, check candidates
+    if [ "$pattern_matched" -eq 0 ] && [ -n "$candidates_list" ]; then
+        # Iterate over each candidate line (SEQUENCE:PROFILE format)
+        while IFS= read -r candidate_line; do
+            [ -z "$candidate_line" ] && continue
+            
+            # Parse SEQUENCE:PROFILE format
+            candidate_sequence="${candidate_line%:*}"
+            candidate_profile="${candidate_line#*:}"
+
+            # Ignore malformed candidate entries from disk/cache.
+            is_valid_score_sequence "$candidate_sequence" || continue
+            is_valid_profile_name "$candidate_profile" || continue
+            
+            # Only match candidates for the same target profile
+            if [ "$candidate_profile" != "$current_profile" ]; then
+                continue
+            fi
+            
+            similarity=$(calculate_candidate_similarity "$switch_sequence" "$candidate_sequence")
+            
+            if [ "$similarity" -ge 90 ]; then
+                echo_debug "power-saver" "Candidate switch pattern MATCHED! Similarity: $similarity%, promoting to permanent"
+                
+                # Promote candidate to permanent
+                promote_candidate_to_permanent "$candidate_sequence" "$candidate_profile"
+                pattern_matched=1
+                break
+            fi
+        done << EOF
+$candidates_list
+EOF
+    fi
+    
+    # If no match, check if this new candidate is too similar to existing candidates
+    if [ "$pattern_matched" -eq 0 ]; then
+        local is_duplicate=0
+        
+        if [ -n "$candidates_list" ]; then
+            while IFS= read -r candidate_line; do
+                [ -z "$candidate_line" ] && continue
+                
+                # Parse candidate: SEQUENCE:PROFILE
+                candidate_sequence="${candidate_line%:*}"
+                candidate_profile="${candidate_line#*:}"
+
+                is_valid_score_sequence "$candidate_sequence" || continue
+                is_valid_profile_name "$candidate_profile" || continue
+                
+                # Only compare same profile
+                if [ "$candidate_profile" = "$current_profile" ]; then
+                    similarity=$(calculate_candidate_similarity "$switch_sequence" "$candidate_sequence")
+                    
+                    if [ "$similarity" -ge 90 ]; then
+                        is_duplicate=1
+                        break
+                    fi
+                fi
+            done << EOF
+$candidates_list
+EOF
+        fi
+        
+        if [ "$is_duplicate" -eq 0 ]; then
+            echo_debug "power-saver" "New switch pattern for $current_profile, storing as candidate"
+            save_candidates "${switch_sequence}:${current_profile}"
+        fi
+    fi
+}
+
+# Consolidate duplicate permanent patterns and prune stale/low-hit entries
+cleanup_permanent_patterns() {
+    local max_per_profile="${1:-20}"
+    local len_i len_j
+
+    # Guard against invalid caller input.
+    case "$max_per_profile" in
+        ''|*[!0-9]*) max_per_profile=20 ;;
+    esac
+
+    if [ "${permanent_pattern_count:-0}" -le 1 ]; then
+        return 0
+    fi
+
+    local i j scores_i hits_i prof_i scores_j hits_j prof_j sim
+    local removed=0
+
+    # Merge near-duplicate permanent patterns (>= 90% similarity, same profile)
+    i=1
+    while [ "$i" -le "$permanent_pattern_count" ]; do
+        eval "scores_i=\$hit_pattern_${i}_scores"
+        eval "hits_i=\$hit_pattern_${i}_hits"
+        eval "prof_i=\$hit_pattern_${i}_target_profile"
+
+        if [ -z "$scores_i" ]; then
+            i=$((i + 1))
+            continue
+        fi
+
+        j=$((i + 1))
+        while [ "$j" -le "$permanent_pattern_count" ]; do
+            eval "scores_j=\$hit_pattern_${j}_scores"
+            eval "hits_j=\$hit_pattern_${j}_hits"
+            eval "prof_j=\$hit_pattern_${j}_target_profile"
+
+            if [ -n "$scores_j" ] && [ "$prof_i" = "$prof_j" ]; then
+                # Avoid merging if sequence lengths differ.
+                len_i=$(printf '%s\n' "$scores_i" | awk -F',' '{print NF}')
+                len_j=$(printf '%s\n' "$scores_j" | awk -F',' '{print NF}')
+                if [ "$len_i" -ne "$len_j" ]; then
+                    j=$((j + 1))
+                    continue
+                fi
+
+                sim=$(calculate_candidate_similarity "$scores_i" "$scores_j")
+                if [ "$sim" -ge 90 ]; then
+                    # Keep the one with more hits, merge hit counts
+                    if [ "$hits_j" -gt "$hits_i" ]; then
+                        scores_i="$scores_j"
+                        eval "hit_pattern_${i}_scores='$scores_j'"
+                    fi
+                    hits_i=$((hits_i + hits_j))
+                    eval "hit_pattern_${i}_hits=$hits_i"
+                    eval "hit_pattern_${j}_scores=''"
+                    removed=$((removed + 1))
+                fi
+            fi
+            j=$((j + 1))
+        done
+        i=$((i + 1))
+    done
+
+    # Sort remaining patterns by HITS descending and cap per profile
+    local raw_list=""
+    i=1
+    while [ "$i" -le "$permanent_pattern_count" ]; do
+        eval "scores_i=\$hit_pattern_${i}_scores"
+        eval "hits_i=\$hit_pattern_${i}_hits"
+        eval "prof_i=\$hit_pattern_${i}_target_profile"
+        if [ -n "$scores_i" ]; then
+            raw_list="${raw_list}${hits_i}|${prof_i}|${scores_i}
+"
+        fi
+        # Clear old variable slot
+        unset "hit_pattern_${i}_scores" "hit_pattern_${i}_hits" "hit_pattern_${i}_target_profile"
+        i=$((i + 1))
+    done
+
+    local sorted_list
+    sorted_list=$(printf '%s' "$raw_list" | awk 'NF' | sort -t '|' -k1,1nr)
+
+    local new_count=0
+    local cnt_sav=0 cnt_bal=0 cnt_prf=0
+    local line p_hits p_prof p_scores keep
+
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        p_hits="${line%%|*}"
+        p_prof="${line#*|}"
+        p_prof="${p_prof%%|*}"
+        p_scores="${line##*|}"
+
+        keep=0
+        case "$p_prof" in
+            SAV)
+                if [ "$cnt_sav" -lt "$max_per_profile" ]; then
+                    cnt_sav=$((cnt_sav + 1))
+                    keep=1
+                fi
+                ;;
+            BAL)
+                if [ "$cnt_bal" -lt "$max_per_profile" ]; then
+                    cnt_bal=$((cnt_bal + 1))
+                    keep=1
+                fi
+                ;;
+            PRF)
+                if [ "$cnt_prf" -lt "$max_per_profile" ]; then
+                    cnt_prf=$((cnt_prf + 1))
+                    keep=1
+                fi
+                ;;
+        esac
+
+        if [ "$keep" -eq 1 ]; then
+            new_count=$((new_count + 1))
+            eval "hit_pattern_${new_count}_scores='$p_scores'"
+            eval "hit_pattern_${new_count}_hits=$p_hits"
+            eval "hit_pattern_${new_count}_target_profile='$p_prof'"
+        else
+            removed=$((removed + 1))
+        fi
+    done <<EOF
+$sorted_list
+EOF
+
+    if [ "$new_count" -ne "$permanent_pattern_count" ] || [ "$removed" -gt 0 ]; then
+        echo_debug "power-saver" "Permanent patterns pruned: $permanent_pattern_count -> $new_count (removed/merged: $removed)"
+        permanent_pattern_count="$new_count"
+        save_psd_state
+    fi
+}
+
+# Check if current lag sequence matches any KNOWN switch patterns
+predict_upcoming_switch() {    
+    local current_sequence="$1"  # Current lag scores (comma-separated)
+    local current_profile="$2"   # Current active profile    
+    
+    if [ -z "$current_sequence" ]; then
+        return
+    fi
+    
+    # Check against all permanent switch patterns
+    if [ "$permanent_pattern_count" -gt 0 ]; then
+        local i=1
+        while [ "$i" -le "$permanent_pattern_count" ]; do
+            eval "pattern_scores=\$hit_pattern_${i}_scores"
+            eval "target_profile=\$hit_pattern_${i}_target_profile"
+            
+            # Skip patterns for current profile (looking for incoming switches)
+            if [ "$target_profile" != "$current_profile" ]; then
+                
+                similarity=$(calculate_candidate_similarity "$current_sequence" "$pattern_scores")
+                
+                if [ "$similarity" -ge 90 ]; then
+                    # Return pattern number and target profile so caller can use correct info
+                    printf '%s|%s\n' "$i" "$target_profile"
+                    return
+                fi
+            fi
+            
+            i=$((i + 1))
+        done
+    fi
+}
+
+# Compare two lag score patterns with tolerance (±3 points per sample)
+calculate_candidate_similarity() {    
+    local pattern1="$1"  # Comma-separated scores
+    local pattern2="$2"  # Comma-separated scores
+    
+    if [ -z "$pattern1" ] || [ -z "$pattern2" ]; then
+        echo 0
+        return
+    fi
+    
+    # Single awk call compares both patterns with ±3 tolerance
+    awk -v p1="$pattern1" -v p2="$pattern2" 'BEGIN {
+        # Split both patterns by comma
+        n1 = split(p1, a1, ",")
+        n2 = split(p2, a2, ",")
+        
+        matches = 0
+        total = 0
+        
+        # Compare each score pair
+        for (i = 1; i <= n1 && i <= n2; i++) {
+            total++
+            
+            # Calculate absolute difference
+            diff = a1[i] - a2[i]
+            if (diff < 0) diff = -diff
+            
+            # Check ±3 tolerance
+            if (diff <= 3) {
+                matches++
+            }
+        }
+        
+        # Return percentage
+        if (total > 0) {
+            percentage = (matches * 100) / total
+            # Round to integer
+            printf "%d\n", percentage
+        } else {
+            print 0
+        }
+    }'
+}
+
+# Promote a candidate switch pattern to permanent storage (with IN-MEMORY CACHING)
+promote_candidate_to_permanent() {    
+    local sequence="$1"
+    local profile="$2"
+    local acquired_tmp_lock=0
+    
+    if [ -z "$sequence" ] || [ -z "$profile" ]; then
+        echo_debug "power-saver" "ERROR: promote requires sequence and profile"
+        return 1
+    fi
+
+    is_valid_score_sequence "$sequence" || {
+        echo_debug "power-saver" "ERROR: invalid score sequence in promote"
+        return 1
+    }
+    is_valid_profile_name "$profile" || {
+        echo_debug "power-saver" "ERROR: invalid profile in promote"
+        return 1
+    }
+
+    # Acquire temporary lock only when no long-lived daemon lock is present.
+    if [ "${PSD_LOCK_HELD:-0}" -ne 1 ]; then
+        if ! lock_psd "candidates"; then
+            echo_debug "lock" "promote_candidate_to_permanent skipped (candidates lock busy)"
+            return 0
+        fi
+        acquired_tmp_lock=1
+    fi
+    
+    # Check if this exact sequence already exists in cache
+    if printf '%s\n' "$psd_state_cache" | grep -q "HIT_PATTERN_.*_SCORES='$sequence'" 2>/dev/null; then
+        echo_debug "power-saver" "DUPLICATE PREVENTED: Sequence already exists as permanent pattern"
+        
+        # Still remove from candidates cache to avoid re-promoting
+        local escaped_sequence
+        escaped_sequence=$(printf '%s\n' "$sequence" | sed 's/[[\.*^$/]/\\&/g')
+        candidates_cache=$(printf '%s\n' "$candidates_cache" | grep -v "^${escaped_sequence}:${profile}$" 2>/dev/null || true)
+        candidates_list="$candidates_cache"
+        # Write updated cache to disk
+        printf "%s" "$candidates_cache" > "$VARDIR/candidates.conf" 2>/dev/null
+        [ "$acquired_tmp_lock" -eq 1 ] && unlock_psd "candidates"
+        return 0
+    fi
+    
+    # Increment counter for next pattern
+    permanent_pattern_count=$((permanent_pattern_count + 1))
+
+    # Initialize shell variables for newly promoted pattern (used by save_psd_state)
+    eval "hit_pattern_${permanent_pattern_count}_scores='$sequence'"
+    eval "hit_pattern_${permanent_pattern_count}_hits=2"
+    eval "hit_pattern_${permanent_pattern_count}_target_profile='$profile'"
+    export "hit_pattern_${permanent_pattern_count}_scores"
+    export "hit_pattern_${permanent_pattern_count}_hits"
+    export "hit_pattern_${permanent_pattern_count}_target_profile"
+
+    # Remove the promoted sequence from candidates cache
+    local escaped_sequence
+    escaped_sequence=$(printf '%s\n' "$sequence" | sed 's/[[\.*^$/]/\\&/g')
+    candidates_cache=$(printf '%s\n' "$candidates_cache" | grep -v "^${escaped_sequence}:${profile}$" 2>/dev/null || true)
+    candidates_list="$candidates_cache"
+
+    # Write updated candidates cache to disk immediately
+    printf "%s" "$candidates_cache" > "$VARDIR/candidates.conf" 2>/dev/null
+
+    # Persist state and refresh psd_state_cache from generated state file
+    save_psd_state
+
+    [ "$acquired_tmp_lock" -eq 1 ] && unlock_psd "candidates"
+}
+
+calculate_optimal_sav_threshold() {
+    # Calculate optimal SAV/BAL threshold based on historical load distribution
+    # Goal: maximize time in SAV profile while maintaining responsiveness
+    # Heuristic: set SAV threshold where ~75-80% of samples fall below it
+    
+    # Requires: CUMULATIVE_BUCKET_0_5, etc. (persistent cumulative values from state file)
+    # Returns: new recommended low threshold (5, 8, 10, or 12)
+    
+    # Use cumulative bucket sum, not HISTORY_COUNT (which is only current window)
+    local total_samples=$((${CUMULATIVE_BUCKET_0_5:-0} + ${CUMULATIVE_BUCKET_5_10:-0} + ${CUMULATIVE_BUCKET_10_15:-0} + ${CUMULATIVE_BUCKET_15_20:-0} + ${CUMULATIVE_BUCKET_20plus:-0}))
+    
+    if [ "$total_samples" -lt 5 ]; then
+        # Not enough data - need at least 5 cumulative samples
+        echo 5
+        return
+    fi
+    
+    local percent_0_5=$(( ${CUMULATIVE_BUCKET_0_5:-0} * 100 / total_samples))
+    local percent_0_10=$(( (${CUMULATIVE_BUCKET_0_5:-0} + ${CUMULATIVE_BUCKET_5_10:-0}) * 100 / total_samples))
+    local percent_0_15=$(( (${CUMULATIVE_BUCKET_0_5:-0} + ${CUMULATIVE_BUCKET_5_10:-0} + ${CUMULATIVE_BUCKET_10_15:-0}) * 100 / total_samples))
+
+    # Decision tree: recommend threshold based on typical load pattern
+    if [ "$percent_0_5" -ge 70 ]; then
+        # Most samples are below 5 → aggressive power savings possible
+        echo 10
+    elif [ "$percent_0_10" -ge 75 ]; then
+        # 75% below 10 → safe to raise threshold to 8-10
+        echo 13
+    elif [ "$percent_0_15" -ge 75 ]; then
+        # 75% below 15 → conservative raise to 12
+        echo 16
+    else
+        # No clear optimization opportunity
+        echo 9
+    fi
+}
+
+calculate_optimal_threshold_offset() {
+    # Calculate optimal THRESHOLD_OFFSET based on workload distribution volatility
+    # Goal: adapt offset to system's natural load variability
+    # 
+    # High volatility (wide spread) → larger offset (robust)
+    # Low volatility (concentrated) → smaller offset (responsive)
+    #
+    # Uses bucket distribution to determine volatility
+    # Returns: new recommended OFFSET (8, 12, or 16)
+    
+    local total_samples=$((${CUMULATIVE_BUCKET_0_5:-0} + ${CUMULATIVE_BUCKET_5_10:-0} + ${CUMULATIVE_BUCKET_10_15:-0} + ${CUMULATIVE_BUCKET_15_20:-0} + ${CUMULATIVE_BUCKET_20plus:-0}))
+    
+    if [ $total_samples -lt 5 ]; then
+        # Not enough data, use default
+        printf '%s\n' "$SAV_DYNAMIC_THRESHOLD_OFFSET"
+        return
+    fi
+    
+    # Find the dominant bucket (highest concentration)
+    local max_bucket="${CUMULATIVE_BUCKET_0_5:-0}"
+    [ "${CUMULATIVE_BUCKET_5_10:-0}" -gt "$max_bucket" ] && max_bucket="${CUMULATIVE_BUCKET_5_10:-0}"
+    [ "${CUMULATIVE_BUCKET_10_15:-0}" -gt "$max_bucket" ] && max_bucket="${CUMULATIVE_BUCKET_10_15:-0}"
+    [ "${CUMULATIVE_BUCKET_15_20:-0}" -gt "$max_bucket" ] && max_bucket="${CUMULATIVE_BUCKET_15_20:-0}"
+    [ "${CUMULATIVE_BUCKET_20plus:-0}" -gt "$max_bucket" ] && max_bucket="${CUMULATIVE_BUCKET_20plus:-0}"
+    
+    # Calculate concentration percentage (how much is in the dominant bucket)
+    local concentration=$((max_bucket * 100 / total_samples))
+    
+    # Decision tree: recommend offset based on concentration
+    # High concentration = stable load = tight offset (responsive)
+    # Low concentration = volatile load = loose offset (robust against spikes)
+    if [ "$concentration" -ge 70 ]; then
+        # Very stable load → tight, responsive thresholds
+        echo 8
+    elif [ "$concentration" -ge 50 ]; then
+        # Moderate volatility → balanced thresholds
+        echo 12
+    else
+        # High volatility → loose, robust thresholds
+        echo 16
+    fi
+}
+
+adapt_dynamic_thresholds() {
+    # Auto-calibrate HYST, SWITCH_DELTA, MIND, thr_high and core-scaling steps
+    local offset="${optimal_offset:-12}"
+    local base_low="${optimal_low:-10}"
+
+    # Derive Hysteresis, Switch-Delta and Min-Delay from workload volatility
+    if [ "$offset" -le 8 ]; then
+        HYST=5
+        SAV_DYNAMIC_SWITCH_DELTA=4
+        MIND=4
+    elif [ "$offset" -le 12 ]; then
+        HYST=7
+        SAV_DYNAMIC_SWITCH_DELTA=5
+        MIND=6
+    else
+        HYST=10
+        SAV_DYNAMIC_SWITCH_DELTA=7
+        MIND=8
+    fi
+
+    # Align core-scaling steps so 100% cores are active right at thr_low
+    CORE_SCALE_STEP=$((base_low / 3))
+    [ "$CORE_SCALE_STEP" -lt 2 ] && CORE_SCALE_STEP=2
+
+    # Adapt thr_high (PRF threshold) based on heavy-load frequency
+    local total_samples=$((${CUMULATIVE_BUCKET_0_5:-0} + ${CUMULATIVE_BUCKET_5_10:-0} + ${CUMULATIVE_BUCKET_10_15:-0} + ${CUMULATIVE_BUCKET_15_20:-0} + ${CUMULATIVE_BUCKET_20plus:-0}))
+    if [ "$total_samples" -ge 50 ]; then
+        local pct_heavy=$(( ${CUMULATIVE_BUCKET_20plus:-0} * 100 / total_samples ))
+        if [ "$pct_heavy" -ge 20 ]; then
+            thr_high=65
+        elif [ "$pct_heavy" -ge 10 ]; then
+            thr_high=70
+        else
+            thr_high=75
+        fi
+    fi
+
+    echo_debug "power-saver" "Auto-tuned thresholds: low=$base_low high=$thr_high hyst=$HYST delta=$SAV_DYNAMIC_SWITCH_DELTA mind=$MIND core_step=$CORE_SCALE_STEP"
+}
+
+prediction_is_ready() {
+    [ -n "${longterm_buf:-}" ] || return 1
+    [ "${prediction_time:-0}" -eq 0 ] ||
+        [ "${longterm_sample_generation:-0}" -gt "${prediction_sample_generation:-0}" ]
+}
+
+learn_prediction_model() {
+    # Compare both forecasts against the same observation, even when the baseline was used.
+    [ "${prediction_model_valid:-0}" -eq 1 ] || return 0
+
+    local model_error=$((longterm_avg - prediction_model_avg))
+    local model_abs_error=$model_error
+    local baseline_error=$((longterm_avg - prediction_baseline_avg))
+    [ "$model_abs_error" -lt 0 ] && model_abs_error=$((-model_abs_error))
+    [ "$baseline_error" -lt 0 ] && baseline_error=$((-baseline_error))
+
+    if [ "${prediction_model_samples:-0}" -eq 0 ]; then
+        prediction_model_error_x100=$((model_abs_error * 100))
+        prediction_baseline_error_x100=$((baseline_error * 100))
+    else
+        # Exponentially weighted errors give recent comparisons more influence.
+        prediction_model_error_x100=$(((${prediction_model_error_x100:-0} * 3 + model_abs_error * 100) / 4))
+        prediction_baseline_error_x100=$(((${prediction_baseline_error_x100:-0} * 3 + baseline_error * 100) / 4))
+    fi
+    [ "${prediction_model_samples:-0}" -lt 5 ] && prediction_model_samples=$((${prediction_model_samples:-0} + 1))
+
+    # Only repeated errors in the same direction adjust the bias. One outlier is not enough.
+    local direction=0
+    [ "$model_error" -gt 3 ] && direction=1
+    [ "$model_error" -lt -3 ] && direction=-1
+    if [ "$direction" -eq 0 ]; then
+        prediction_error_direction=0
+        prediction_bias_x100=$((${prediction_bias_x100:-0} * 9 / 10))
+    elif [ "$direction" -eq "${prediction_error_direction:-0}" ]; then
+        # Limit the contribution of a single error and the total correction to ±10 points.
+        [ "$model_error" -gt 20 ] && model_error=20
+        [ "$model_error" -lt -20 ] && model_error=-20
+        prediction_bias_x100=$((${prediction_bias_x100:-0} + model_error * 25))
+        [ "$prediction_bias_x100" -gt 1000 ] && prediction_bias_x100=1000
+        [ "$prediction_bias_x100" -lt -1000 ] && prediction_bias_x100=-1000
+    else
+        prediction_error_direction=$direction
+    fi
+
+    prediction_model_valid=0
+    echo_debug "power-saver" "[PREDICT] model MAE=${prediction_model_error_x100}/100 baseline MAE=${prediction_baseline_error_x100}/100 samples=$prediction_model_samples bias=${prediction_bias_x100}/100"
+}
+
+evaluate_prediction() {
+    # Staged evaluation: Quality of predictions improves with more data
+    # Multiple evaluation milestones for confidence building based on sample count
+    # Compares PREDICTION_AVG (what we predicted) with current LONGTERM_AVG
+    # Applies graduated confidence boost scaled by data density
+    #
+    # Evaluation stages (time-based with dynamic sample thresholds):
+    #   Early stage  (+5% for correct, -10% for wrong)
+    #   Mid stage    (+10% for correct, -15% for wrong)
+    #   Late stage   (+15% for correct, -20% for wrong)
+    #   Full stage   (+20% for correct, -25% for wrong)
+    # Sample thresholds depend on SAV_DYNAMIC_INTERVAL and SAV_DYNAMIC_SAMPLES (dynamically calculated)
+    
+    if [ -z "$prediction_time" ] || [ "$prediction_time" -eq 0 ]; then
+        # No previous prediction made yet, skip evaluation
+        echo_debug "power-saver" "[EVAL] SKIP: No prediction made yet (prediction_time=$prediction_time)"
+        return
+    fi
+    
+    local error=$((longterm_avg - prediction_avg))
+    local abs_error="$error"
+    if [ "$error" -lt 0 ]; then
+        abs_error=$(( -error ))
+    fi
+
+    learn_prediction_model
+    # A persisted evaluation must not be repeated after an interrupted learning cycle.
+    prediction_time=0
+    
+    # Calculate HISTORY_COUNT from cumulative bucket data (persistent across daemon restarts!)
+    local bucket_total=$((${CUMULATIVE_BUCKET_0_5:-0} + ${CUMULATIVE_BUCKET_5_10:-0} + ${CUMULATIVE_BUCKET_10_15:-0} + ${CUMULATIVE_BUCKET_15_20:-0} + ${CUMULATIVE_BUCKET_20plus:-0}))
+    HISTORY_COUNT=$bucket_total
+    
+    # Determine evaluation stage based on cumulative historical sample count (reflects data quality across daemon sessions)
+    local stage="early"
+    local confidence_boost=5
+    local confidence_penalty=10
+    
+    # Dynamic thresholds: EVAL_EARLY_THRESHOLD, EVAL_MID_THRESHOLD, EVAL_LATE_THRESHOLD, EVAL_FULL_THRESHOLD
+    if [ "$HISTORY_COUNT" -ge "$EVAL_FULL_THRESHOLD" ]; then
+        stage="full"        
+        confidence_boost=20
+        confidence_penalty=25
+    elif [ "$HISTORY_COUNT" -ge "$EVAL_LATE_THRESHOLD" ]; then
+        stage="late"        
+        confidence_boost=15
+        confidence_penalty=20
+    elif [ "$HISTORY_COUNT" -ge "$EVAL_MID_THRESHOLD" ]; then
+        stage="mid"         
+        confidence_boost=10
+        confidence_penalty=15
+    elif [ "$HISTORY_COUNT" -ge "$EVAL_EARLY_THRESHOLD" ]; then
+        stage="early"       
+        confidence_boost=5
+        confidence_penalty=10
+    fi
+    
+    # Count every evaluation; predictions within ±3 points are correct
+    prediction_total=$((prediction_total + 1))
+    if [ "$abs_error" -le 3 ]; then
+        # Good prediction - increase confidence with stage-based boost
+        prediction_hits=$((prediction_hits + 1))
+        trend_confidence=$((trend_confidence + confidence_boost))
+        [ "$trend_confidence" -gt 100 ] && trend_confidence=100
+        echo_debug "power-saver" "[EVAL] CORRECT: predicted_avg=$prediction_avg vs actual_avg=$longterm_avg (error=$error) → TREND_CONFIDENCE=$trend_confidence +$confidence_boost% ($prediction_hits/$prediction_total hits at $stage/$HISTORY_COUNT samples)"
+    else
+        # Bad prediction - decrease confidence with stage-based penalty
+        local actual_penalty=$confidence_penalty
+        if [ "$abs_error" -ge 5 ]; then
+            # Very wrong (error >= 5 points) → amplify penalty
+            actual_penalty=$((confidence_penalty + 10))
+        fi
+        trend_confidence=$((trend_confidence - actual_penalty))
+        [ "$trend_confidence" -lt 0 ] && trend_confidence=0
+        echo_debug "power-saver" "[EVAL] WRONG: predicted_avg=$prediction_avg vs actual_avg=$longterm_avg (error=$error) → TREND_CONFIDENCE=$trend_confidence -$actual_penalty% ($prediction_hits/$prediction_total hits at $stage/$HISTORY_COUNT samples)"
+    fi
+    
+    # Adapt learning interval based on TREND_CONFIDENCE (0-100)
+    if [ "$prediction_total" -ge 3 ]; then
+        local old_interval="$optimal_update_interval"
+        
+        if [ "$trend_confidence" -ge 75 ]; then
+            # Excellent confidence - very stable system, maximum energy save
+            optimal_update_interval=$((SAV_DYNAMIC_LONGTERM_PERIOD * 4 / 2))  # (EVAL_FULL_THRESHOLD samples @ current INTERVAL)
+        elif [ "$trend_confidence" -ge 50 ]; then
+            # Moderate confidence - neutral position
+            optimal_update_interval=$((SAV_DYNAMIC_LONGTERM_PERIOD * 3 / 2))  # (EVAL_LATE_THRESHOLD samples @ current INTERVAL)
+        elif [ "$trend_confidence" -ge 25 ]; then
+            # Low confidence - uncertain
+            optimal_update_interval=$((SAV_DYNAMIC_LONGTERM_PERIOD * 1 / 2))  # (EVAL_MID_THRESHOLD samples @ current INTERVAL)
+        else
+            # Very low confidence - need frequent evaluation
+            optimal_update_interval=$((SAV_DYNAMIC_LONGTERM_PERIOD * 2 / 3)) # (EVAL_EARLY_THRESHOLD samples @ current INTERVAL)
+        fi
+
+        optimal_update_interval=$(( ((optimal_update_interval + 59) / 60) * 60 ))
+        
+        if [ "$old_interval" -ne "$optimal_update_interval" ]; then
+            echo_debug "power-saver" "Learning interval adapted: TREND_CONFIDENCE=$trend_confidence% → interval=${optimal_update_interval}s (was ${old_interval}s) [stage=$stage]"
+        fi
+    fi
+    
+    # Export stage to global variable so save_psd_state() can access it
+    STAGE=$stage
+    
+    echo_debug "power-saver" "[EVAL] Updated globals: TREND_CONFIDENCE=$trend_confidence, PREDICTION_HITS=$prediction_hits, PREDICTION_TOTAL=$prediction_total, STAGE=$STAGE"
+}
+
+# Makes a new prediction for the next period    
+make_prediction() {
+    # Compare consecutive learning cycles, not the score at the last profile switch.
+    local trend=0
+    if [ "${previous_cycle_valid:-0}" -eq 1 ]; then
+        trend=$((longterm_avg - previous_cycle_avg))
+    fi
+
+    local model_avg=$longterm_avg
+    if [ "$trend" -ge 3 ] || [ "$trend" -le -3 ]; then
+        model_avg=$((model_avg + trend * trend_confidence / 100))
+    fi
+    model_avg=$((model_avg + ${prediction_bias_x100:-0} / 100))
+    [ "$model_avg" -lt 0 ] && model_avg=0
+    [ "$model_avg" -gt 95 ] && model_avg=95
+
+    # Benchmark the corrected trend in shadow mode until it beats the simple baseline.
+    prediction_baseline_avg=$longterm_avg
+    [ "$prediction_baseline_avg" -lt 0 ] && prediction_baseline_avg=0
+    [ "$prediction_baseline_avg" -gt 95 ] && prediction_baseline_avg=95
+    prediction_model_avg=$model_avg
+    prediction_model_valid=1
+    prediction_avg=$prediction_baseline_avg
+    if [ "${prediction_model_samples:-0}" -ge 5 ] &&
+       [ "${prediction_model_error_x100:-0}" -lt "${prediction_baseline_error_x100:-0}" ]; then
+        prediction_avg=$prediction_model_avg
+    fi
+
+    previous_cycle_avg=$longterm_avg
+    previous_cycle_valid=1
+    prediction_sample_generation=${longterm_sample_generation:-0}
+    prediction_offset=$optimal_offset
+    prediction_time=$(date +%s)
+    echo_debug "power-saver" "[PREDICT] trend=$trend model=$prediction_model_avg baseline=$prediction_baseline_avg selected=$prediction_avg"
+}
+
+# Clean up on daemon shutdown: reactivate all CPU cores and save state
+cleanup_daemon() {    
+    # Ensure optimal_low has a value before saving
+    if [ -z "$optimal_low" ]; then
+        optimal_low=5
+    fi
+
+    # Save last battery capacity to LAST_MIN_CAPACITY for next daemon run
+    local end_cap
+    end_cap=$(get_battery_capacity)
+    if [ "$end_cap" -ge 0 ] && [ "$end_cap" -lt "${LAST_MIN_CAPACITY:-100}" ]; then
+        LAST_MIN_CAPACITY="$end_cap"
+    fi
+    
+    # Only save state if we actually learned something
+    # This prevents overwriting existing learned state if daemon crashes at startup
+    local history_count
+    history_count=$(printf '%s\n' "$longterm_buf" | wc -w)
+    if [ "$history_count" -ge 2 ]; then
+        save_psd_state
+    else
+        echo_debug "power-saver" "Daemon stopped before learning (${history_count} samples) - preserving existing state"
+    fi
+    
+    # Scale back to full performance before exit (0 = all cores)
+    local cpu_online_dir="/sys/devices/system/cpu"
+    local total_cores=0
+    
+    for cpu_online in "$cpu_online_dir"/cpu[0-9]*/online; do
+        if [ -f "$cpu_online" ]; then
+            total_cores=$((total_cores + 1))
+        fi
+    done
+    
+    local cpu_mask
+    cpu_mask="0-$total_cores"
+    if [ "$total_cores" -lt 1 ]; then
+        unlock_psd "daemon"
+        return 0
+    else
+        enable_cgroup_controller
+        printf "%s" "$cpu_mask" > "/sys/fs/cgroup/system.slice/cpuset.cpus" 2>/dev/null
+        printf "%s" "$cpu_mask" > "/sys/fs/cgroup/user.slice/cpuset.cpus" 2>/dev/null
+    fi
+
+    # Reset wireless interfaces to default (AC) on shutdown
+    manage_wireless_interfaces "AC"
+
+    # Reset CPU and io weight to default
+    enable_cgroup_controller
+    write_cpu_weight
+    write_io_weight
+
+    # Stop scx-p2dq
+    stop_scx_p2dq
+    
+    # Remove PID file
+    remove_pidfile
+
+    # Release daemon lock on shutdown.
+    unlock_psd "daemon"
+}
+
+# Helper function for one-time hardware path initialization before the loop
+init_runtime_paths() {
+    BAT_DIR=""
+    for d in /sys/class/power_supply/BAT*; do
+        if [ -d "$d" ]; then
+            BAT_DIR="$d"
+            break
+        fi
+    done
+
+    NUM_CPUS=$(nproc 2>/dev/null || echo 4)
+}
+
+reload_cache() {
+    echo_debug "power-saver" "CACHE RELOAD triggered (external state files may have changed)"
+
+    psd_state_loaded=0
+    load_psd_state
+    load_candidates 1
+    build_profile "${last_state:-SAV}"
+}
+
+get_ac_power() {
+    # Zero-fork read using cached BAT_DIR
+    local bat_dir="${BAT_DIR:-}"
+    if [ -z "$bat_dir" ]; then
+        for d in /sys/class/power_supply/BAT*; do
+            [ -d "$d" ] && { bat_dir="$d"; break; }
+        done
+    fi
+
+    if [ -n "$bat_dir" ] && [ -r "$bat_dir/status" ]; then
+        local status=""
+        read -r status < "$bat_dir/status" 2>/dev/null
+        case "$status" in
+            Discharging) echo 0; return 0 ;;
+            *) echo 1; return 0 ;;
+        esac
+    fi
+    
+    for d in /sys/class/power_supply/AC*; do
+        if [ -r "$d/online" ]; then
+            local online=1
+            read -r online < "$d/online" 2>/dev/null
+            printf '%s\n' "${online:-1}"
+            return 0
+        fi
+    done
+
+    echo 1
+}
+
+get_battery_capacity() {
+    local bat_dir="${BAT_DIR:-}"
+    if [ -z "$bat_dir" ]; then
+        for d in /sys/class/power_supply/BAT*; do
+            [ -d "$d" ] && { bat_dir="$d"; break; }
+        done
+    fi
+
+    if [ -n "$bat_dir" ] && [ -r "$bat_dir/capacity" ]; then
+        local capacity=""
+        read -r capacity < "$bat_dir/capacity" 2>/dev/null
+        if [ -n "$capacity" ] && [ "$capacity" -ge 0 ] && [ "$capacity" -le 100 ] 2>/dev/null; then
+            printf '%s\n' "$capacity"
+            return 0
+        fi
+    fi
+    
+    echo -1
+    return 0
+}
+
+get_lag_score() {
+    local cache_file="$RUNDIR/profile_lag_snapshot"
+    
+    if [ -r /proc/stat ]; then
+        local cpu_line
+        read -r cpu_line < /proc/stat 2>/dev/null
+        # shellcheck disable=2086
+        set -- $cpu_line
+        shift
+    else
+        echo 0
+        return
+    fi
+    
+    local current_idle="$4"
+    local current_iowait="$5"
+    
+    local cpu_total=0
+    for val in "$@"; do
+        cpu_total=$((cpu_total + val))
+    done
+    
+    local last_cpu_time=0 last_idle=0 last_iowait=0
+    if [ -r "$cache_file" ]; then
+        read -r last_cpu_time last_idle last_iowait < "$cache_file" 2>/dev/null
+    fi
+    [ -z "$last_cpu_time" ] && last_cpu_time=0
+    [ -z "$last_idle" ] && last_idle=0
+    [ -z "$last_iowait" ] && last_iowait=0
+    
+    printf "%s" "$cpu_total $current_idle $current_iowait" > "$cache_file" 2>/dev/null
+    
+    local cpu_delta=$((cpu_total - last_cpu_time))
+    local idle_delta=$((current_idle - last_idle))
+    local iowait_delta=$((current_iowait - last_iowait))
+    
+    if [ "$cpu_delta" -le 0 ]; then
+        echo 0
+        return
+    fi
+    
+    local busy_delta=$((cpu_delta - idle_delta - iowait_delta))
+    local cpu_pct=$((busy_delta * 100 / cpu_delta))
+    local iowait_pct=$((iowait_delta * 100 / cpu_delta))
+    
+    local lag_score=0
+    if [ "$cpu_pct" -lt 40 ]; then
+        lag_score=$((cpu_pct / 2))
+    elif [ "$cpu_pct" -lt 70 ]; then
+        lag_score=$((20 + (cpu_pct - 40) * 4 / 3))
+    elif [ "$cpu_pct" -lt 95 ]; then
+        lag_score=$((60 + (cpu_pct - 70) * 4 / 3))
+    else
+        lag_score=$((95 + (cpu_pct - 95)))
+    fi
+    
+    if [ "$iowait_pct" -gt 10 ]; then
+        lag_score=$((lag_score + (iowait_pct / 2)))
+    fi
+    
+    # Use cached NUM_CPUS instead of an nproc subshell
+    local num_cpus="${NUM_CPUS:-4}"
+
+    if [ "$lag_score" -gt 50 ] && [ -r /proc/loadavg ]; then
+        local load_1min load_rest load_before_dot load_after_dot load_int
+        read -r load_1min load_rest < /proc/loadavg 2>/dev/null
+
+        case "$load_1min" in
+            *.*) ;;
+            *) load_1min="${load_1min}.00" ;;
+        esac    
+        
+        if [ -n "$load_1min" ]; then
+            load_before_dot="${load_1min%.*}"
+            load_after_dot="${load_1min#*.}"
+            load_int="${load_before_dot}${load_after_dot}"
+            
+            while [ "${#load_int}" -gt 1 ] && [ "${load_int%"${load_int#?}"}" = "0" ]; do
+                load_int="${load_int#0}"
+            done
+            load_int=$((load_int))
+            
+            local cpus_scaled=$((num_cpus * 100))
+            local excess_load=$((load_int - cpus_scaled))
+            
+            if [ "$excess_load" -gt 0 ]; then
+                local load_bonus=$((excess_load * 3 / 100))
+                [ "$load_bonus" -gt 15 ] && load_bonus=15
+                lag_score=$((lag_score + load_bonus))
+            fi
+        fi
+    fi
+    
+    [ "$lag_score" -gt 100 ] && lag_score=100
+    [ "$lag_score" -lt 0 ] && lag_score=0
+    
+    printf '%s\n' "$lag_score"
+}
+
+apply_profile() {
+    local profile="$1"
+    local workload="${2:-0}"
+    local switch_type="${3:-THRESHOLD}"
+    
+    local current_ts="${now:-$(date +%s)}"
+    if [ -n "$profile_start_time" ] && [ "$profile_start_time" -gt 0 ] && [ -n "$last_state" ]; then
+        local time_in_profile=$((current_ts - profile_start_time))
+        case "$last_state" in
+            SAV) time_seconds_in_sav=$((${time_seconds_in_sav:-0} + time_in_profile)) ;;
+            BAL) time_seconds_in_bal=$((${time_seconds_in_bal:-0} + time_in_profile)) ;;
+            PRF) time_seconds_in_prf=$((${time_seconds_in_prf:-0} + time_in_profile)) ;;
+        esac
+        TIME_SECONDS_IN_SAV=${time_seconds_in_sav:-0}
+        TIME_SECONDS_IN_BAL=${time_seconds_in_bal:-0}
+        TIME_SECONDS_IN_PRF=${time_seconds_in_prf:-0}
+        echo_debug "power-saver" "Time accumulated (profile switch): SAV=$time_seconds_in_sav BAL=$time_seconds_in_bal PRF=$time_seconds_in_prf"
+    fi
+    
+    profile_start_time="$current_ts"
+
+    local desired_opmode
+    desired_opmode="$(resolve_cpu_driver_opmode "$profile" "$switch_type")"
+    apply_cpu_driver_opmode "$desired_opmode"
+
+    build_profile "$profile"
+ 
+    case "$profile" in
+        SAV)
+            pm_qos_constraint=100000
+            cpu_weight_user=600
+            cpu_weight_system=400
+            io_weight_user=600
+            io_weight_system=400
+            write_to_sysfs "$profile_sav_platform_profile" "/sys/firmware/acpi/platform_profile"
+            write_to_sysfs "$profile_sav_pcie_aspm" "/sys/module/pcie_aspm/parameters/policy"
+            write_pattern_to_sysfs "$profile_sav_scaling_governor" "/sys/devices/system/cpu/cpufreq/policy*/scaling_governor"
+            write_pattern_to_sysfs "$profile_sav_scaling_min_freq" "/sys/devices/system/cpu/cpufreq/policy*/scaling_min_freq"
+            write_pattern_to_sysfs "$profile_sav_scaling_max_freq" "/sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq"
+            write_pattern_to_sysfs "$profile_sav_energy_perf_bias" "/sys/devices/system/cpu/cpu*/power/energy_perf_bias"
+            write_to_sysfs "$profile_sav_cpu_min_perf" "/sys/devices/system/cpu/intel_pstate/min_perf_pct"
+            write_to_sysfs "$profile_sav_cpu_max_perf" "/sys/devices/system/cpu/intel_pstate/max_perf_pct"
+            write_to_sysfs "$profile_sav_cpu_boost" "/sys/devices/system/cpu/cpufreq/boost"
+            write_to_sysfs "$profile_sav_cpu_no_turbo" "/sys/devices/system/cpu/intel_pstate/no_turbo"
+            write_to_sysfs "$profile_sav_cpu_hwp_dyn_boost" "/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost"
+            write_to_sysfs "$profile_sav_mem_sleep" "/sys/power/mem_sleep"
+            write_to_sysfs "$profile_sav_nmi_watchdog" "/proc/sys/kernel/nmi_watchdog"
+            write_to_sysfs "$profile_sav_laptop_mode" "/proc/sys/vm/laptop_mode"
+            write_to_sysfs "$profile_sav_dirty_centisecs" "/proc/sys/vm/dirty_writeback_centisecs"
+            write_to_sysfs "$profile_sav_dirty_ex_centisecs" "/proc/sys/vm/dirty_expire_centisecs"
+            write_pattern_to_sysfs "$profile_sav_sata_linkpwr" "/sys/class/scsi_host/host*/link_power_management_policy"
+            write_pattern_to_sysfs "$profile_sav_disk_scheduler" "/sys/block/*/queue/scheduler"
+            write_pattern_to_sysfs "$profile_sav_intel_gpu_power_profile" "/sys/class/drm/card?/device/tile*/gt*/freq*/power_profile"
+            write_pattern_to_sysfs "$profile_sav_amd_dpm_perf_level" "/sys/class/drm/card?/device/power_dpm_force_performance_level"
+            write_pattern_to_sysfs "$profile_sav_amd_abm_level" "/sys/class/drm/card?/*-eDP*/amdgpu/panel_power_savings"
+            write_pattern_to_sysfs "$profile_sav_energy_policy" "/sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference"
+            ;;
+        BAL)
+            pm_qos_constraint=10000
+            cpu_weight_user=500
+            cpu_weight_system=500
+            io_weight_user=500
+            io_weight_system=500
+            write_to_sysfs "$profile_bal_platform_profile" "/sys/firmware/acpi/platform_profile"
+            write_to_sysfs "$profile_bal_pcie_aspm" "/sys/module/pcie_aspm/parameters/policy"
+            write_pattern_to_sysfs "$profile_bal_scaling_governor" "/sys/devices/system/cpu/cpufreq/policy*/scaling_governor"
+            write_pattern_to_sysfs "$profile_bal_scaling_min_freq" "/sys/devices/system/cpu/cpufreq/policy*/scaling_min_freq"
+            write_pattern_to_sysfs "$profile_bal_scaling_max_freq" "/sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq"
+            write_pattern_to_sysfs "$profile_bal_energy_perf_bias" "/sys/devices/system/cpu/cpu*/power/energy_perf_bias"
+            write_to_sysfs "$profile_bal_cpu_min_perf" "/sys/devices/system/cpu/intel_pstate/min_perf_pct"
+            write_to_sysfs "$profile_bal_cpu_max_perf" "/sys/devices/system/cpu/intel_pstate/max_perf_pct"
+            write_to_sysfs "$profile_bal_cpu_boost" "/sys/devices/system/cpu/cpufreq/boost"
+            write_to_sysfs "$profile_bal_cpu_no_turbo" "/sys/devices/system/cpu/intel_pstate/no_turbo"
+            write_to_sysfs "$profile_bal_cpu_hwp_dyn_boost" "/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost"
+            write_to_sysfs "$profile_bal_mem_sleep" "/sys/power/mem_sleep"
+            write_to_sysfs "$profile_bal_nmi_watchdog" "/proc/sys/kernel/nmi_watchdog"
+            write_to_sysfs "$profile_bal_laptop_mode" "/proc/sys/vm/laptop_mode"
+            write_to_sysfs "$profile_bal_dirty_centisecs" "/proc/sys/vm/dirty_writeback_centisecs"
+            write_to_sysfs "$profile_bal_dirty_ex_centisecs" "/proc/sys/vm/dirty_expire_centisecs"
+            write_pattern_to_sysfs "$profile_bal_sata_linkpwr" "/sys/class/scsi_host/host*/link_power_management_policy"
+            write_pattern_to_sysfs "$profile_bal_disk_scheduler" "/sys/block/*/queue/scheduler"
+            write_pattern_to_sysfs "$profile_bal_intel_gpu_power_profile" "/sys/class/drm/card?/device/tile*/gt*/freq*/power_profile"
+            write_pattern_to_sysfs "$profile_bal_amd_dpm_perf_level" "/sys/class/drm/card?/device/power_dpm_force_performance_level"
+            write_pattern_to_sysfs "$profile_bal_amd_abm_level" "/sys/class/drm/card?/*-eDP*/amdgpu/panel_power_savings"
+            write_pattern_to_sysfs "$profile_bal_energy_policy" "/sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference"
+            ;;
+        PRF)
+            pm_qos_constraint=100
+            cpu_weight_user=800
+            cpu_weight_system=200
+            io_weight_user=800
+            io_weight_system=200
+            write_to_sysfs "$profile_prf_platform_profile" "/sys/firmware/acpi/platform_profile"
+            write_to_sysfs "$profile_prf_pcie_aspm" "/sys/module/pcie_aspm/parameters/policy"
+            write_pattern_to_sysfs "$profile_prf_scaling_governor" "/sys/devices/system/cpu/cpufreq/policy*/scaling_governor"
+            write_pattern_to_sysfs "$profile_prf_scaling_min_freq" "/sys/devices/system/cpu/cpufreq/policy*/scaling_min_freq"
+            write_pattern_to_sysfs "$profile_prf_scaling_max_freq" "/sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq"
+            write_pattern_to_sysfs "$profile_prf_energy_perf_bias" "/sys/devices/system/cpu/cpu*/power/energy_perf_bias"
+            write_to_sysfs "$profile_prf_cpu_min_perf" "/sys/devices/system/cpu/intel_pstate/min_perf_pct"
+            write_to_sysfs "$profile_prf_cpu_max_perf" "/sys/devices/system/cpu/intel_pstate/max_perf_pct"
+            write_to_sysfs "$profile_prf_cpu_boost" "/sys/devices/system/cpu/cpufreq/boost"
+            write_to_sysfs "$profile_prf_cpu_no_turbo" "/sys/devices/system/cpu/intel_pstate/no_turbo"
+            write_to_sysfs "$profile_prf_cpu_hwp_dyn_boost" "/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost"
+            write_to_sysfs "$profile_prf_mem_sleep" "/sys/power/mem_sleep"
+            write_to_sysfs "$profile_prf_nmi_watchdog" "/proc/sys/kernel/nmi_watchdog"
+            write_to_sysfs "$profile_prf_laptop_mode" "/proc/sys/vm/laptop_mode"
+            write_to_sysfs "$profile_prf_dirty_centisecs" "/proc/sys/vm/dirty_writeback_centisecs"
+            write_to_sysfs "$profile_prf_dirty_ex_centisecs" "/proc/sys/vm/dirty_expire_centisecs"
+            write_pattern_to_sysfs "$profile_prf_sata_linkpwr" "/sys/class/scsi_host/host*/link_power_management_policy"
+            write_pattern_to_sysfs "$profile_prf_disk_scheduler" "/sys/block/*/queue/scheduler"
+            write_pattern_to_sysfs "$profile_prf_intel_gpu_power_profile" "/sys/class/drm/card?/device/tile*/gt*/freq*/power_profile"
+            write_pattern_to_sysfs "$profile_prf_amd_dpm_perf_level" "/sys/class/drm/card?/device/power_dpm_force_performance_level"
+            write_pattern_to_sysfs "$profile_prf_amd_abm_level" "/sys/class/drm/card?/*-eDP*/amdgpu/panel_power_savings"
+            write_pattern_to_sysfs "$profile_prf_energy_policy" "/sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference"                        
+            ;;
+        *)
+            pm_qos_constraint=""
+            cpu_weight_user=""
+            cpu_weight_system=""
+            io_weight_user=""
+            io_weight_system=""
+            ;;
+    esac
+
+    scale_cpu_cores "$workload" "$profile"
+    write_cpu_weight "$cpu_weight_user" "$cpu_weight_system"
+    write_io_weight "$io_weight_user" "$io_weight_system"
+    
+    local prev_state
+    prev_state="${last_state:-${manual_prof:-$LAST_STATE}}"
+
+    echo_debug "power-saver" "[$switch_type] switched from $prev_state to $profile at (avg=$workload)"
+
+    last_state="$profile"
+ 
+    if [ -n "$pm_qos_constraint" ]; then
+        set_pm_qos_constraints "$pm_qos_constraint"
+    fi
+    
+    mkdir -p "$RUNDIR" 2>/dev/null || true
+    printf "%s\n" "$profile" > "$RUNDIR/active_profile.tmp" 2>/dev/null || true
+    mv -f "$RUNDIR/active_profile.tmp" "$RUNDIR/active_profile" 2>/dev/null || true
+}
+
+run_loop() {
+    if ! lock_psd "daemon"; then
+        echo_debug "lock" "run_loop skipped (daemon lock busy)"
+        return 0
+    fi
+    
+    shutdown=false
+    trap 'shutdown=true' TERM INT
+    trap 'cleanup_daemon' EXIT
+    trap 'handle_sighup' HUP
+    trap 'handle_sigusr1' USR1
+    trap 'handle_sigusr2' USR2
+   
+    permanent_pattern_count=${permanent_pattern_count:-0}
+    
+    if [ -n "$HISTORY_SCORES" ]; then
+        old_ifs="$IFS"
+        IFS=','
+        # shellcheck disable=SC2086
+        set -- $HISTORY_SCORES
+        HISTORY_COUNT=$#
+        IFS="$old_ifs"
+    else
+        HISTORY_COUNT=${HISTORY_COUNT:-0}
+    fi
+    
+    export CUMULATIVE_BUCKET_0_5 CUMULATIVE_BUCKET_5_10 CUMULATIVE_BUCKET_10_15 CUMULATIVE_BUCKET_15_20 CUMULATIVE_BUCKET_20plus
+
+    INTERVAL=${SAV_DYNAMIC_INTERVAL:-2}
+    SAMPLES=${SAV_DYNAMIC_SAMPLES:-4}
+    HYST=${SAV_DYNAMIC_HYSTERESIS:-5}
+    MIND=${SAV_DYNAMIC_MIN_DELAY:-3}
+    SAV_DYNAMIC_SWITCH_DELTA=${SAV_DYNAMIC_SWITCH_DELTA:-4}
+
+    if [ "${PREDICTION_TOTAL:-0}" -gt 0 ]; then
+        prediction_pct=$(((PREDICTION_HITS * 100) / PREDICTION_TOTAL))
+    else
+        prediction_pct=1
+    fi
+    
+    temp_period=$(((TREND_CONFIDENCE + prediction_pct) * INTERVAL))
+    temp_period=$((((temp_period + 59) / 60) * 60))
+    
+    SAV_DYNAMIC_LONGTERM_PERIOD=${temp_period:-120}
+    
+    EVAL_EARLY_THRESHOLD=$((SAV_DYNAMIC_LONGTERM_PERIOD / INTERVAL / 8)) 
+    EVAL_MID_THRESHOLD=$((SAV_DYNAMIC_LONGTERM_PERIOD / INTERVAL / 4))
+    EVAL_LATE_THRESHOLD=$((SAV_DYNAMIC_LONGTERM_PERIOD / INTERVAL / 2))
+    EVAL_FULL_THRESHOLD=$((SAV_DYNAMIC_LONGTERM_PERIOD / INTERVAL))
+    
+    optimal_low=${optimal_low:-5}
+    [ -z "$optimal_low" ] && optimal_low=5
+    optimal_offset=${optimal_offset:-${SAV_DYNAMIC_THRESHOLD_OFFSET:-13}}
+    
+    bucket_sum=$((${CUMULATIVE_BUCKET_0_5:-0} + ${CUMULATIVE_BUCKET_5_10:-0} + ${CUMULATIVE_BUCKET_10_15:-0} + ${CUMULATIVE_BUCKET_15_20:-0} + ${CUMULATIVE_BUCKET_20plus:-0}))
+    
+    if [ "$HISTORY_COUNT" -ge 5 ] || [ "$bucket_sum" -ge 100 ]; then
+        optimal_low=$(calculate_optimal_sav_threshold)
+        optimal_offset=$(calculate_optimal_threshold_offset)
+    else
+        echo_debug "power-saver" "Using default thresholds: optimal_low=$optimal_low, optimal_offset=$optimal_offset (insufficient history: $bucket_sum cumulative samples)"
+    fi
+    
+    SAV_DYNAMIC_THRESHOLD_OFFSET=$optimal_offset
+    thr_low=$optimal_low
+    thr_high=75
+
+    # adapt_dynamic_thresholds runs in the first loop iteration (last_optimal_update=0)
+    last_optimal_update=0
+    optimal_update_interval=${SAV_DYNAMIC_LONGTERM_PERIOD:-120}
+   
+    last_state=${last_state:-"SAV"}
+    last_change=0
+    last_ac_check=0
+    last_wireless_check=0
+    cached_ac_status=0
+    sample_buf=""
+    prev_avg=0
+    current_interval=$INTERVAL
+    last_profile_score=${last_profile_score:-0}
+    
+    longterm_buf=${longterm_buf:-""}
+    last_adaptive_check=0
+    last_adapt_thr_low=${last_adapt_thr_low:-0}
+    last_adapt_thr_high=${last_adapt_thr_high:-0}
+    longterm_avg=${longterm_avg:-0}
+    # Forecasts and consecutive-cycle comparisons cannot span a daemon restart.
+    prediction_time=0
+    prediction_model_valid=0
+    previous_cycle_valid=0
+    prediction_error_direction=0
+    prediction_bias_x100=${prediction_bias_x100:-0}
+    prediction_model_samples=${prediction_model_samples:-0}
+    prediction_model_error_x100=${prediction_model_error_x100:-0}
+    prediction_baseline_error_x100=${prediction_baseline_error_x100:-0}
+    longterm_sample_generation=0
+    prediction_sample_generation=0
+    
+    time_seconds_in_sav=${time_seconds_in_sav:-0}
+    time_seconds_in_bal=${time_seconds_in_bal:-0}
+    time_seconds_in_prf=${time_seconds_in_prf:-0}
+    now=$(date +%s)
+    profile_start_time=$now
+    
+    last_snapshot_timestamp=${last_snapshot_timestamp:-0}
+    last_snapshot_charge_mah=${last_snapshot_charge_mah:-0}
+    last_snapshot_voltage_mv=${last_snapshot_voltage_mv:-0}
+    
+    startup_current_mah=$(get_battery_charge_mah)
+    startup_charge_detected=0
+    if [ "$last_snapshot_charge_mah" -gt 0 ] && [ "$startup_current_mah" -gt "$last_snapshot_charge_mah" ]; then
+        startup_charge_detected=1
+        echo_debug "power-saver" "Energy: Battery charged during daemon downtime (was $last_snapshot_charge_mah mAh, now $startup_current_mah mAh)"
+    fi
+
+    handle_charge_threshold_cycle "$startup_current_mah" "$startup_charge_detected"
+    
+    # Ring buffer tracking for switch_buf (max. 10 elements, without tr/wc subshells)
+    switch_buf=""
+    switch_buf_count=0
+    last_proactive_pattern_num=""
+    
+    permanent_pattern_count=${permanent_pattern_count:-0}
+        
+    while [ "$shutdown" = false ]; do
+        now=$(date +%s)
+
+        # Check AC status (every 2*INTERVAL)
+        if [ $((now - last_ac_check)) -ge $((INTERVAL * 2)) ]; then
+            last_ac_check=$now
+            cached_ac_status=$(get_ac_power)
+        fi
+
+        if [ "$cached_ac_status" = "1" ]; then
+            echo_debug "power-saver" "switched to AC mode, applying PRF profile and stopping daemon"
+            handle_ac_fullcharge "$cached_ac_status"
+            exit 0
+        fi
+
+        # Check wireless interfaces at a reduced rate (every 10s instead of every second)
+        if [ $((now - last_wireless_check)) -ge 10 ]; then
+            last_wireless_check=$now
+            manage_wireless_interfaces "BAT"
+        fi
+
+        # Check whether a manual profile has been set via Desktop/PPD
+        if [ -r "$RUNDIR/manual_override" ]; then
+            in_manual_override=1
+            manual_prof=""
+            read -r manual_prof < "$RUNDIR/manual_override" 2>/dev/null
+            if is_valid_profile_name "$manual_prof"; then
+                if [ "$last_state" != "$manual_prof" ]; then
+                    apply_profile "$manual_prof" "${avg:-0}" "MANUAL"
+                    last_state="$manual_prof"
+                    last_change=$now
+                    prediction_time=0
+                    prediction_model_valid=0
+                    previous_cycle_valid=0
+                    prediction_error_direction=0
+                    switch_buf=""
+                    switch_buf_count=0
+                    last_proactive_pattern_num=""
+                    save_psd_state
+                fi
+                sleep 1
+                continue
+            fi
+        elif [ "${in_manual_override:-0}" -eq 1 ] || [ "$PSD_WAKEUP" -eq 1 ]; then
+            # Automatic mode was reactivated: keep current profile and resume normal threshold logic.
+            in_manual_override=0
+            PSD_WAKEUP=0
+            last_proactive_pattern_num=""
+            prediction_time=0
+            prediction_model_valid=0
+            previous_cycle_valid=0
+            prediction_error_direction=0
+            longterm_buf=""
+            switch_buf=""
+            switch_buf_count=0
+            last_change=$now
+            save_psd_state
+        fi
+        
+        # Periodic learning and evaluation phase
+        if [ $((now - last_optimal_update)) -ge "$optimal_update_interval" ]; then
+            last_optimal_update=$now
+
+            # Only evaluate a forecast after at least one new long-term observation.
+            prediction_cycle_ready=0
+                if prediction_is_ready; then
+                prediction_cycle_ready=1
+                evaluate_prediction
+            fi
+            save_psd_state
+            
+            new_optimal_low=$(calculate_optimal_sav_threshold)
+            new_optimal_offset=$(calculate_optimal_threshold_offset)
+            
+            if [ "$new_optimal_low" != "$optimal_low" ]; then
+                optimal_low=$new_optimal_low
+                thr_low=$optimal_low
+            fi
+            
+            if [ "$new_optimal_offset" != "$optimal_offset" ]; then
+                optimal_offset=$new_optimal_offset
+                SAV_DYNAMIC_THRESHOLD_OFFSET=$optimal_offset
+            fi
+            
+            if [ "$prediction_cycle_ready" -eq 1 ]; then
+                make_prediction
+            fi
+
+            adapt_dynamic_thresholds
+            
+            current_pattern=""
+            for entry in $longterm_buf; do
+                score="${entry#*:}"
+                if [ -z "$current_pattern" ]; then
+                    current_pattern="$score"
+                else
+                    current_pattern="${current_pattern},${score}"
+                fi
+            done
+
+            if [ -n "$current_pattern" ]; then
+                check_and_manage_candidates "$last_state" "$current_pattern"
+            fi
+            
+            save_psd_state
+        fi
+
+        # Capture lag score and PM QoS
+        pct=$(get_lag_score)
+        pm_qos=$(get_pm_qos_requirement)
+        
+        if [ "$pm_qos" -ge 0 ] && [ "$pm_qos" -gt "$pct" ]; then
+            pct=$pm_qos
+        fi
+        
+        sample_buf="$sample_buf $pct"
+        # shellcheck disable=2086
+        set -- $sample_buf
+        count=$#
+        if [ "$count" -gt "$SAMPLES" ]; then
+            shift_count=$((count - SAMPLES))
+            i=0; newbuf=""
+            for val in "$@"; do
+                i=$((i+1))
+                [ $i -gt $shift_count ] && newbuf="$newbuf $val"
+            done
+            sample_buf="$newbuf"
+        fi
+
+        sum=0; n=0
+        for v in $sample_buf; do sum=$((sum+v)); n=$((n+1)); done
+        avg=0
+        [ $n -gt 0 ] && avg=$((sum / n))
+
+        # Evaluate battery cap once per loop and enforce PRF lockout below 20%.
+        battery_cap=$(get_battery_capacity)
+        if [ "$battery_cap" -ge 0 ] && [ "$battery_cap" -lt 20 ]; then
+            battery_low=true
+        else
+            battery_low=false
+        fi
+
+        # Adaptive Sampling-Interval
+        delta_avg=$((avg - prev_avg))
+        current_interval=$INTERVAL
+        
+        if [ $delta_avg -gt 20 ]; then
+            current_interval=1
+        elif [ $delta_avg -gt 10 ]; then
+            current_interval=2
+        elif [ $delta_avg -gt 5 ]; then
+            current_interval=3
+        elif [ $delta_avg -lt -15 ]; then
+            current_interval=$((INTERVAL + 2))
+        fi
+        
+        threshold_distance=$((thr_high - HYST - avg))
+        if [ $threshold_distance -gt 0 ] && [ $threshold_distance -le 20 ] && [ $delta_avg -gt 0 ]; then
+            current_interval=1
+        fi
+        
+        low_threshold_distance=$((avg - (thr_low - HYST)))
+        if [ $low_threshold_distance -gt -20 ] && [ $low_threshold_distance -le 0 ] && [ $delta_avg -lt 0 ]; then
+            current_interval=1
+        fi
+        
+        prev_avg=$avg
+
+        # Update long-term buffer, buckets, and pattern matching
+        if [ $((now - last_adaptive_check)) -ge "${SAV_DYNAMIC_INTERVAL:-2}" ]; then
+            last_adaptive_check=$now
+            longterm_buf="$longterm_buf $now:$avg"
+            
+            if [ "$avg" -lt 5 ]; then 
+                CUMULATIVE_BUCKET_0_5=$((${CUMULATIVE_BUCKET_0_5:-0} + 1))
+            elif [ "$avg" -lt 10 ]; then 
+                CUMULATIVE_BUCKET_5_10=$((${CUMULATIVE_BUCKET_5_10:-0} + 1))
+            elif [ "$avg" -lt 15 ]; then 
+                CUMULATIVE_BUCKET_10_15=$((${CUMULATIVE_BUCKET_10_15:-0} + 1))
+            elif [ "$avg" -lt 20 ]; then 
+                CUMULATIVE_BUCKET_15_20=$((${CUMULATIVE_BUCKET_15_20:-0} + 1))
+            else 
+                CUMULATIVE_BUCKET_20plus=$((${CUMULATIVE_BUCKET_20plus:-0} + 1))
+            fi
+            
+            # Limited ring buffer (max. 10 elements) without subshells
+            if [ -z "$switch_buf" ]; then
+                switch_buf="$avg"
+                switch_buf_count=1
+            elif [ "$switch_buf_count" -lt 10 ]; then
+                switch_buf="$switch_buf,$avg"
+                switch_buf_count=$((switch_buf_count + 1))
+            else
+                switch_buf="${switch_buf#*,},$avg"
+            fi
+            
+            # Proactive pattern matching and profile switching
+            proactive_matched=0
+            
+            if [ "$switch_buf_count" -ge "$SAMPLES" ] && [ "$SAMPLES" -gt 0 ]; then
+                predicted=$(predict_upcoming_switch "$switch_buf" "$last_state")
+                if [ -n "$predicted" ]; then
+                    predicted_num="${predicted%|*}"
+                    predicted_profile="${predicted#*|}"
+                    
+                    if [ "$predicted_num" = "$last_proactive_pattern_num" ] && [ "$last_state" = "$predicted_profile" ]; then
+                        proactive_matched=1
+                    elif [ -n "$predicted_num" ] && [ "$predicted_profile" != "$last_state" ]; then
+                        if [ "$predicted_profile" = "PRF" ] && [ "$battery_low" = true ]; then
+                            predicted_profile="BAL"
+                        fi
+
+                        eval "pattern_hits=\$hit_pattern_${predicted_num}_hits"
+                        
+                        if [ -n "$pattern_hits" ] && [ "$pattern_hits" -ge 2 ]; then
+                            eval "hit_pattern_${predicted_num}_hits=\$((hit_pattern_${predicted_num}_hits + 1))"
+                            proactive_switch_count=$((proactive_switch_count + 1))
+              
+                            if [ "$last_state" = "SAV" ] && [ "$predicted_profile" != "SAV" ]; then
+                                scale_cpu_cores "100" "$predicted_profile"
+                            fi
+
+                            apply_profile "$predicted_profile" "$avg" "PROACTIVE"
+                            
+                            last_state="$predicted_profile"
+                            target="$predicted_profile"
+                            last_profile_score="$avg"
+                            last_proactive_pattern_num="$predicted_num"
+                            
+                            switch_buf=""
+                            switch_buf_count=0
+                            save_psd_state
+                            proactive_matched=1
+                        else
+                            echo_debug "power-saver" "Pattern recognized but low confidence (HITS=${pattern_hits:-?}) - waiting for threshold"
+                        fi
+                    fi
+                fi
+            fi
+            
+            # Trim expired entries from the start of the chronological list
+            cutoff_time=$((now - SAV_DYNAMIC_LONGTERM_PERIOD))
+            # shellcheck disable=SC2086
+            set -- $longterm_buf
+            while [ $# -gt 0 ]; do
+                entry_time="${1%%:*}"
+                if [ "$entry_time" -gt "$cutoff_time" ]; then
+                    break
+                fi
+                shift
+            done
+            longterm_buf="$*"
+
+            # Compute long-term average
+            if [ $# -gt 0 ]; then
+                lt_sum=0
+                lt_count=$#
+                for entry in "$@"; do
+                    score="${entry#*:}"
+                    lt_sum=$((lt_sum + score))
+                done
+                
+                longterm_avg=$((lt_sum / lt_count))
+                longterm_sample_generation=$((longterm_sample_generation + 1))
+
+                adapt_thr_low=$((longterm_avg - SAV_DYNAMIC_THRESHOLD_OFFSET))
+                min_low_floor=$((optimal_low * 75 / 100))
+                [ "$min_low_floor" -lt 8 ] && min_low_floor=8
+                [ "$adapt_thr_low" -lt "$min_low_floor" ] && adapt_thr_low=$min_low_floor
+                adapt_thr_high=$((longterm_avg + SAV_DYNAMIC_THRESHOLD_OFFSET))
+                [ $adapt_thr_low -lt 5 ] && adapt_thr_low=5
+                [ $adapt_thr_high -gt 95 ] && adapt_thr_high=95
+                if [ $adapt_thr_low -ge $adapt_thr_high ]; then
+                    adapt_thr_low=$((adapt_thr_high - 10))
+                    [ $adapt_thr_low -lt 5 ] && adapt_thr_low=5
+                fi
+            fi
+        fi
+
+        # Threshold-based profile switching (if no proactive match)
+        if [ "$proactive_matched" -eq 0 ]; then
+            target="$last_state"
+            use_thr_low=$thr_low
+            use_thr_high=$thr_high
+            
+            if [ -n "${adapt_thr_low:-}" ]; then
+                use_thr_low=$adapt_thr_low
+                use_thr_high=$adapt_thr_high
+                if [ "$adapt_thr_low" != "$last_adapt_thr_low" ] || [ "$adapt_thr_high" != "$last_adapt_thr_high" ]; then
+                    last_adapt_thr_low=$adapt_thr_low
+                    last_adapt_thr_high=$adapt_thr_high
+                fi
+            fi
+
+            if [ "$longterm_avg" -lt "$use_thr_low" ]; then
+                if [ "$avg" -lt $((use_thr_low + HYST)) ]; then
+                    target="SAV"
+                elif [ "$avg" -gt "$use_thr_high" ]; then
+                    target="PRF"
+                fi
+            elif [ "$longterm_avg" -gt "$use_thr_high" ]; then
+                if [ "$last_state" != "PRF" ] && [ "$avg" -gt "$use_thr_low" ]; then
+                    target="PRF"
+                fi
+            else
+                if [ "$last_state" = "SAV" ]; then
+                    [ "$avg" -lt $((use_thr_low + HYST)) ] && target="SAV"
+                elif [ "$last_state" = "PRF" ]; then
+                    [ "$avg" -gt $((use_thr_high - HYST)) ] && target="PRF"
+                else
+                    if [ "$avg" -lt "$use_thr_low" ]; then
+                        target="SAV"
+                    elif [ "$avg" -gt "$use_thr_high" ]; then
+                        target="PRF"
+                    fi
+                fi
+            fi
+        fi
+
+        # Perform delta check and profile switch
+        if [ "$last_state" = "SAV" ]; then
+            # Always scale cores in SAV using current short-term avg so cores ramp up BEFORE profile switch
+            scale_cpu_cores "$avg" "SAV"
+        fi
+
+        if [ "$last_profile_score" -eq 0 ]; then
+            delta=$SAV_DYNAMIC_SWITCH_DELTA
+        else
+            delta=$((avg - last_profile_score))
+            [ $delta -lt 0 ] && delta=$((-delta))
+        fi
+
+        if [ "$target" != "$last_state" ] && [ $((now - last_change)) -ge "$MIND" ] && [ "$delta" -ge "$SAV_DYNAMIC_SWITCH_DELTA" ]; then
+            skip_due_to_spike=false
+
+            # Gate switches out of SAV until all cores are active (unless urgent high-load spike to PRF)
+            if [ "$last_state" = "SAV" ] && [ "${SAV_ALL_CORES_ACTIVE:-0}" -eq 0 ]; then
+                if [ "$target" = "PRF" ] || [ "$avg" -ge "$thr_high" ]; then
+                    # Emergency bypass: unlock all cores immediately and allow profile switch
+                    scale_cpu_cores "100" "SAV"
+                else
+                    echo_debug "power-saver" "Holding switch SAV -> $target: scaling up CPU cores first (avg=$avg)"
+                    skip_due_to_spike=true
+                fi
+            fi
+
+            if [ "$skip_due_to_spike" = false ]; then
+                if { [ "$target" = "SAV" ] && [ "$last_state" = "PRF" ]; } || { [ "$target" = "PRF" ] && [ "$last_state" = "SAV" ]; }; then
+                    avg_drift=$((avg - longterm_avg))
+                    [ $avg_drift -lt 0 ] && avg_drift=$((-avg_drift))
+                    [ $avg_drift -ge 8 ] && skip_due_to_spike=true
+                fi
+            fi
+
+            if [ "$skip_due_to_spike" = false ]; then
+
+                # Battery capacity override (< 20% prevents PRF)
+                battery_cap=$(get_battery_capacity)
+                if [ "$battery_low" = true  ] && [ "$target" = "PRF" ]; then
+                    target="BAL"
+                    echo_debug "power-saver" "Battery low ($battery_cap%) - would switch to PRF but capped at BAL"
+                fi
+
+                apply_profile "$target" "$longterm_avg" "THRESHOLD"
+                last_state="$target"
+                last_change=$now
+                last_profile_score=$avg
+
+                if [ -n "$switch_buf" ]; then
+                    check_and_manage_candidates "$target" "$switch_buf"
+                fi
+
+                switch_buf=""
+                switch_buf_count=0
+                save_psd_state
+            fi
+        fi
+        check_scx_p2dq_running
+        sleep "$current_interval"
+    done
+}
+
+# Main
+
+script_name="$(basename "$0")"
+if [ "$script_name" = "psd" ]; then
+    case "$1" in
+        start)
+            RUNDIR=/run/psd
+            # Start via systemd unit
+            systemctl start psd 2>/dev/null
+            exit $?
+            ;;
+        stop)
+            RUNDIR=/run/psd
+            pid=$(cat "$RUNDIR/psd.pid" 2>/dev/null)
+            stop_ac_status=$(get_ac_power)
+            if [ -n "$pid" ]; then
+                # udev can stop the service before run_loop observes AC.
+                handle_ac_fullcharge "$stop_ac_status"
+                # Try graceful termination first (SIGTERM)
+                # This will trigger cleanup_daemon through EXIT trap
+                kill -TERM "$pid" 2>/dev/null
+            fi
+
+            #Fallback cleanup in case process is already dead but PID file exists
+            remove_pidfile
+
+            # apply the appropriate profile based on AC power status (SAV for battery, PRF for AC)
+            # shellcheck disable=SC2015
+            if [ "$stop_ac_status" = "0" ]; then
+                psd apply "SAV" "Stop"
+            else
+                psd apply "PRF" "Stop"
+            fi
+            ;;
+        run)
+            RUNDIR=/run/psd
+            # Check AC status immediately on startup (don't wait for first interval)
+            if [ "$(get_ac_power)" = "0" ]; then
+                mkdir -p "$RUNDIR" 2>/dev/null || true
+                create_pidfile
+                rm -f "$RUNDIR/manual_override" 2>/dev/null || true
+                lock_psd "daemon" || { echo "psd daemon is already running"; exit 1; }
+                init_runtime_paths
+                start_scx_p2dq
+                load_psd_state
+                cleanup_permanent_patterns 20
+                cleanup_redundant_candidates
+                charge_threshold "${SMART_CHARGE_LIMIT:-80}"
+                set_idle_governor
+                optimize_vm_parameters
+                enable_favordynmods
+                enable_cgroup_controller
+                manage_wireless_interfaces "BAT"
+                sleep 3
+                apply_profile "SAV" "" "Startup"
+                run_loop
+            else
+                echo "AC power detected - psd daemon will not run"
+                exit 1
+            fi
+            ;;
+        apply)
+            # Apply a specific profile (SAV, BAL, PRF) without running the daemon
+            RUNDIR=/run/psd
+            case "$2" in
+                SAV|BAL|PRF)
+                    init_runtime_paths
+                    apply_profile "$2" "" "Manual"
+                    ;;
+                *)
+                    echo "Usage: $0 apply {SAV|BAL|PRF}"
+                    exit 2
+                    ;;
+            esac
+            ;;
+        hold)
+            # Hold a profile while a child command runs.
+            shift
+            if [ "$#" -lt 2 ]; then
+                echo "Usage: $0 hold {SAV|BAL|PRF|power-saver|balanced|performance} [--] command [args...]" >&2
+                exit 2
+            fi
+
+            case "$1" in
+                SAV|power-saver) hold_profile="power-saver" ;;
+                BAL|balanced) hold_profile="balanced" ;;
+                PRF|performance) hold_profile="performance" ;;
+                *)
+                    echo "Usage: $0 hold {SAV|BAL|PRF|power-saver|balanced|performance} [--] command [args...]" >&2
+                    exit 2
+                    ;;
+            esac
+            shift
+            if [ "${1:-}" = "--" ]; then
+                shift
+            fi
+            if [ "$#" -eq 0 ]; then
+                echo "Usage: $0 hold {SAV|BAL|PRF|power-saver|balanced|performance} [--] command [args...]" >&2
+                exit 2
+            fi
+
+            python3 - "$hold_profile" "$@" <<'PY'
+import os
+import subprocess
+import sys
+import time
+
+profile, *command = sys.argv[1:]
+
+def get_flatpak_app_id(command):
+    if not command or os.path.basename(command[0]) != "flatpak":
+        return None
+    try:
+        index = command.index("run") + 1
+    except ValueError:
+        return None
+
+    options_with_values = {"--arch", "--branch", "--command", "--commit", "--runtime"}
+    while index < len(command):
+        arg = command[index]
+        if arg in options_with_values:
+            index += 2
+        elif arg.startswith("-"):
+            index += 1
+        else:
+            return arg
+    return None
+
+
+def wait_for_flatpak_app(app_id):
+    if not app_id:
+        return
+
+    started = time.monotonic()
+    seen_running = False
+    while True:
+        try:
+            result = subprocess.run(
+                ["flatpak", "ps", "--columns=application"],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            return
+
+        running = any(line.strip() == app_id for line in result.stdout.splitlines())
+        if running:
+            seen_running = True
+        elif seen_running or time.monotonic() - started >= 3:
+            return
+
+        time.sleep(0.5)
+
+try:
+    import dbus
+
+    bus = dbus.SystemBus()
+    obj = bus.get_object(
+        "org.freedesktop.UPower.PowerProfiles",
+        "/org/freedesktop/UPower/PowerProfiles",
+    )
+    profiles = dbus.Interface(obj, "org.freedesktop.UPower.PowerProfiles")
+
+    app_id = get_flatpak_app_id(command) or os.path.basename(command[0]) or command[0]
+
+    cookie = profiles.HoldProfile(profile, "Started via psd hold", app_id)
+except Exception as exc:
+    print(f"psd hold: could not acquire D-Bus profile hold: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    try:
+        result = subprocess.run(command, check=False).returncode
+        flatpak_app_id = get_flatpak_app_id(command)
+        if result == 0 and flatpak_app_id:
+            # `flatpak run` can exit after forwarding activation to an already
+            # running GUI instance. Keep the hold until that app instance exits.
+            wait_for_flatpak_app(flatpak_app_id)
+    except FileNotFoundError as exc:
+        print(f"psd hold: command not found: {exc.filename}", file=sys.stderr)
+        result = 127
+    except OSError as exc:
+        print(f"psd hold: could not start command: {exc}", file=sys.stderr)
+        result = 126
+finally:
+    try:
+        profiles.ReleaseProfile(cookie)
+    except Exception as exc:
+        print(f"psd hold: warning: could not release D-Bus profile hold: {exc}", file=sys.stderr)
+
+sys.exit(result)
+PY
+            exit $?
+            ;;
+        status)
+            # Display daemon statistics (no root required)
+            RUNDIR=/run/psd
+            pid=$(cat "$RUNDIR/psd.pid" 2>/dev/null)
+            if [ -n "$pid" ]; then
+                display_status
+            else
+                echo "psd daemon is not running"
+                exit 1                
+            fi
+            ;;
+        fullcharge)
+            RUNDIR=/run/psd
+            mkdir -p "$RUNDIR" 2>/dev/null || true
+            touch "$RUNDIR/force_full_charge"
+            charge_threshold 100
+            CHARGE_FULL_PENDING=1
+            if is_running; then
+                pid=$(cat "$RUNDIR/psd.pid" 2>/dev/null)
+                if [ -n "$pid" ]; then
+                    kill -USR1 "$pid" 2>/dev/null || true
+                fi
+            fi
+            echo "Smart Charging: One-time full charge (100%) scheduled."
+            ;;
+        *)
+            echo "Usage: $0 {start|stop|run|status|apply|hold|fullcharge}"
+            exit 2
+            ;;
+    esac
+fi
