@@ -265,6 +265,7 @@ write_to_sysfs() {
     esac
 
     printf '%s\n' "$value" > "$file" 2>/dev/null || return 1
+
     written=$(cat "$file" 2>/dev/null || true)
     case "$written" in
         "$value"|*"[$value]"*) return 0 ;;
@@ -276,31 +277,13 @@ write_to_sysfs() {
 write_pattern_to_sysfs() {
     local value="$1"
     local pattern="$2"
-    local file current written_value rc=0
+    local file rc=0
 
     [ -n "$value" ] || return 0
     [ -n "$pattern" ] || return 0
 
     for file in $pattern; do
-        [ -f "$file" ] || continue
-        [ -w "$file" ] || continue
-
-        if read -r current < "$file" 2>/dev/null && [ "$current" = "$value" ]; then
-            continue
-        fi
-
-        if ! printf '%s\n' "$value" > "$file" 2>/dev/null; then
-            rc=1
-            continue
-        fi
-
-        written_value=$(cat "$file" 2>/dev/null || true)
-        case "$written_value" in
-            "$value"|*"[$value]"*) ;;
-            *)
-                printf '%s\n' "$value" > "$file" 2>/dev/null || rc=1
-                ;;
-        esac
+        write_to_sysfs "$value" "$file" || rc=1
     done
 
     return "$rc"

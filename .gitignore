@@ -18,3 +18,4 @@ worktree*
 .vscode
 .editorconfig
 tests/*
+!tests/sysfs-pattern-regression.sh
